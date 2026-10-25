@@ -9,10 +9,12 @@ over WebTransport, where a subsystem declares a component living elsewhere by it
 **Architecture:**
 - **objectspell gains two things:** listeners that run on the browser's event loop, and an
   optional `serde` feature. With that feature, every emitter registers an erased-serde encoder for
-  its signals.
+  its signals; a signal with a parameter that is not `Serialize` stays local.
 - **portalcraft adds the rest:**
   - a contract macro, which registers a decoder;
-  - a `Portal` placed explicitly in `connect((…, portal))`. It brings one stand-in component per
+  - a `Portal` placed explicitly in `connect((…, web, Portal::new()))`. It is an objectspell
+    state, so the application configures it with a receiver written on it
+    (`impl Web for Portal`, calling `listen` or `dial`). It brings one stand-in component per
     contract, exports local signals to the sessions that import them, and injects decoded remote
     signals through the stand-ins.
 - **Sessions** exchange postcard frames over one WebTransport bidirectional stream: `wtransport` on
@@ -25,13 +27,14 @@ over WebTransport, where a subsystem declares a component living elsewhere by it
   `wasm-bindgen-futures`;
 - for the demos: Yew 0.22 + Trunk 0.21, and axum 0.8 to serve the page.
 
-**Spec:** `docs/design/2026-10-02-portalcraft.md` (revised 2026-10-03, approved).
+**Spec:** `docs/design/2026-10-02-portalcraft.md` (revised 2026-10-19 from Max's notes,
+approved).
 
 ## Global Constraints
 
 - Lab proof of concept: every crate has `publish = false`; nothing is published.
 - objectspell is a path dependency, `../../objectspell-rs/objectspell` (from the examples,
-  `../../../objectspell-rs/objectspell`). `~/lab/objectspell-rs` must be on branch `portalcraft`
+  `../../../../objectspell-rs/objectspell`). `~/lab/objectspell-rs` must be on branch `portalcraft`
   while building.
 - objectspell's default build is unchanged: the `serde` feature is off by default, and
   `wasm-bindgen-futures` is a `cfg(target_arch = "wasm32")` dependency only.
@@ -45,15 +48,18 @@ over WebTransport, where a subsystem declares a component living elsewhere by it
   another project.
 - Commit messages are a single imperative line, such as `Add the wire format`, with no body and
   no trailers. Git identity is already set per repo.
+- Run `cargo fmt --all` before each commit; objectspell-rs's CI checks formatting.
 
 ## Review Focus
 
-These are the five failure modes most likely to bite that no feature test would naturally
+These are the seven failure modes most likely to bite that no feature test would naturally
 exercise. Each is pinned by a test in the task named.
 
-1. **A browser tab that vanishes without closing** (killed tab, dropped network). The server must
-   end that session, emit `Portal.closed`, and stop sending to it. Task 8:
-   `a_peer_that_vanishes_is_closed_on_the_server`.
+1. **A browser tab that goes away** (closed, killed, or cut off). The server must end that
+   session, emit `Portal.closed`, and stop sending to it. Task 8:
+   `a_peer_that_closes_is_closed_on_the_server` pins a peer that closes its connection. One that
+   goes silent instead is closed by the 10 s idle timeout set in `native::bind`; a wtransport
+   client cannot fake that, since dropping one sends a close.
 2. **A crossing signal emitted while no browser is connected.** It must be dropped quietly, with
    nothing queued and no panic. Task 6: `exporting_with_no_sessions_sends_nothing`.
 3. **Two browsers, only one importing a channel.** Only that one may receive it. Task 6:
@@ -64,13 +70,21 @@ exercise. Each is pinned by a test in the task named.
    `an_undecodable_signal_ends_the_session`.
 5. **A frame split across reads, or several frames in one read.** It must be reassembled exactly.
    Task 3: `decodes_frames_split_across_chunks` and `decodes_several_frames_in_one_chunk`.
+6. **A receiver written on the Portal.** It must run, and be validated like any other receiver,
+   while the Portal's own dispatchers are not. Task 8:
+   `a_receiver_written_on_the_portal_makes_it_listen` and
+   `a_receiver_on_the_portal_missing_part_of_its_channel_is_rejected`.
+7. **A signal that hands over a channel.** It must compile with the `serde` feature, stay out of
+   the hello, and never be sent. Task 2:
+   `a_route_with_a_parameter_that_is_not_serialize_stays_local`; Task 6:
+   `a_route_that_stays_local_is_never_sent`.
 
 ## File Structure
 
 ```
 ~/lab/objectspell-rs (branch portalcraft)
   objectspell/src/listener.rs        NEW  ListenerHandle: Tokio task, or the browser's event loop
-  objectspell/src/encoding.rs        NEW  EncoderRegistration & co. (feature "serde")
+  objectspell/src/encoding.rs        NEW  EncoderRegistration, the Serialize probe (feature "serde")
   objectspell/src/lib.rs             module + the two cfg variants of `__encoders!`
   objectspell/src/{any_state,state,connector}.rs      use ListenerHandle
   objectspell-macros/src/lib.rs      start_listener type; emit `objectspell::__encoders!`
@@ -87,13 +101,13 @@ exercise. Each is pinned by a test in the task named.
     stand_in.rs   Injector + StandIn (a component fed from outside)
     hub.rs        sessions, export fan-out, inbound delivery, Portal signals, shutdown flag
     session.rs    one session over in-memory pipes
-    portal.rs     Portal (Connectable) + PortalState (AnyState) + listen loop
-    native.rs     Portal::new(addr), wtransport accept loop, graceful close   cfg(not wasm32)
-    browser.rs    Portal::new(url, digest), web-sys WebTransport             cfg(wasm32)
-    testing.rs    hand-written fixtures                                       cfg(test)
-  portalcraft/tests/{common/mod.rs,contracts.rs,wiring.rs,native_session.rs,shutdown.rs}
+    portal.rs     Portal (Connectable, an objectspell state) + export and shutdown dispatchers
+    native.rs     Portal::listen(addr), wtransport accept loop, graceful close   cfg(not wasm32)
+    browser.rs    Portal::dial(url, digest), web-sys WebTransport               cfg(wasm32)
+    testing.rs    hand-written fixtures                                          cfg(test)
+  portalcraft/tests/{common/mod.rs,contracts.rs,wiring.rs,portal_wiring.rs,native_session.rs,shutdown.rs}
   portalcraft-macros/src/lib.rs      the contract macro
-  examples/server, examples/browser, examples/chat-server, examples/chat-browser
+  examples/simple/{server,browser}, examples/chat/{server,browser}
 ```
 
 ---
@@ -250,9 +264,117 @@ cargo test --workspace
 cargo build -p objectspell --target wasm32-unknown-unknown
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p objectspell --target wasm32-unknown-unknown -- -D warnings
+cargo fmt --all --check
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 ```
 Expected: everything passes. `finished_resolves_even_if_the_task_panicked` prints a panic
 message to stderr, and that is expected.
+
+- [ ] **Step 7b: Run a topology in Chrome** (throwaway, never committed; the controller runs it
+  with Claude in Chrome)
+
+The builds above prove that objectspell compiles for wasm32, not that it runs there. This runs
+listeners on the page's event loop, receivers found through `inventory`, and connect and
+disconnect. Make a Trunk crate in a scratch directory outside both repos.
+
+`Cargo.toml`:
+```toml
+[package]
+name = "objectspell-smoke"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+objectspell = { path = "/Users/signaldetect/lab/objectspell-rs/objectspell" }
+wasm-bindgen = "0.2.129"
+wasm-bindgen-futures = "0.4.79"
+web-sys = { version = "0.3.106", features = ["console"] }
+```
+
+`index.html`:
+```html
+<!DOCTYPE html>
+<html>
+    <head><meta charset="utf-8" /><title>objectspell smoke</title></head>
+    <body></body>
+</html>
+```
+
+`src/main.rs`:
+```rust
+use objectspell::Connector;
+
+#[objectspell::emitter]
+pub trait Pinger {
+    async fn pinged(n: u32);
+}
+
+#[objectspell::state]
+pub struct Pinger {}
+
+#[objectspell::receiver]
+impl Connector for Pinger {
+    async fn connected(&self) {
+        self.pinged(1).await;
+    }
+
+    async fn disconnected(&self) {}
+}
+
+#[objectspell::state]
+pub struct Logger {}
+
+#[objectspell::receiver]
+impl Pinger for Logger {
+    async fn pinged(&self, n: u32) {
+        web_sys::console::log_1(&format!("pinged {n}").into());
+    }
+}
+
+#[objectspell::receiver]
+impl Pinger for Connector {
+    async fn pinged(&self, _n: u32) {
+        self.disconnect().await;
+    }
+}
+
+fn main() {
+    wasm_bindgen_futures::spawn_local(async {
+        match Connector::new().connect((Pinger::default(), Logger::default())).await {
+            Ok(()) => web_sys::console::log_1(&"disconnected".into()),
+            Err(error) => web_sys::console::error_1(&error.to_string().into()),
+        }
+    });
+}
+```
+
+Run `trunk build`, then serve the build in the background with
+`python3 -m http.server 8090 --bind 127.0.0.1 --directory dist`. Open `http://127.0.0.1:8090/` in
+a new tab and read the console.
+
+Expected: `pinged 1`, then `disconnected`.
+
+If the console shows `disconnected` alone, the module's constructors did not run. Nothing that
+registers through `inventory` exists then: no receivers, so the topology has nothing to run, and
+no wiring error appears either. Call them first thing in `main`, as `inventory`'s documentation
+prescribes (repeated calls are harmless), and run it again:
+```rust
+#[cfg(target_family = "wasm")]
+unsafe extern "C" {
+    fn __wasm_call_ctors();
+}
+
+fn main() {
+    #[cfg(target_family = "wasm")]
+    unsafe { __wasm_call_ctors() };
+    // …
+}
+```
+Then record the outcome in this plan, in Task 10 Step 4: whether the browser `main`s of Tasks 10
+and 11 need the call. Stop the server and delete the scratch crate.
 
 - [ ] **Step 8: Changelog** — in `CHANGELOG.md`, below the intro paragraph, add
 
@@ -269,7 +391,7 @@ message to stderr, and that is expected.
 - [ ] **Step 9: Commit**
 
 ```bash
-git add -A objectspell objectspell-macros CHANGELOG.md
+git add -A objectspell objectspell-macros CHANGELOG.md Cargo.lock
 git commit -m "Run listeners on the browser's event loop on wasm32"
 ```
 
@@ -285,11 +407,13 @@ git commit -m "Run listeners on the browser's event loop on wasm32"
 - Produces, under the `serde` feature, `objectspell::encoding` (all `pub`):
   - `type Encoded = Box<dyn erased_serde::Serialize + Send + Sync>`;
   - `RouteParams { name: &'static str, params: &'static [&'static str] }`;
-  - `EncoderRegistration { channel: &'static str, routes: &'static [RouteParams], encode: fn(&Signal) -> Result<Encoded, EncodeError> }`;
+  - `EncoderRegistration { channel: &'static str, routes: &'static [RouteParams], serializable: fn(&str) -> bool, encode: fn(&Signal) -> Result<Encoded, EncodeError> }`;
   - `encoders() -> impl Iterator<Item = &'static EncoderRegistration>`;
   - `EncodeError { channel: String, route: String, reason: String }` (`Display` + `Error`);
   - `argument<T: Any + Clone>(&Signal, &str) -> Result<T, EncodeError>`;
-  - `unknown_route(&Signal) -> EncodeError`.
+  - `unknown_route(&Signal) -> EncodeError` and `local_route(&Signal) -> EncodeError`;
+  - hidden, for the macro: `Probe<T>` and its two traits, `ViaSerde` (on `Probe<T>`, for a
+    `Serialize` tuple) and `LocalOnly` (on `&Probe<T>`, the fallback).
 - Produces `objectspell::__encoders!` (hidden): a no-op without the feature.
 
 - [ ] **Step 1: Write the failing test** — `objectspell/tests/encoding.rs`
@@ -365,17 +489,50 @@ fn an_undeclared_route_is_an_error() {
 fn the_connector_registers_one_too() {
     assert!(encoders().any(|registration| registration.channel == "Connector"));
 }
+
+/// Hands a channel to a neighbour: a sender is not `Serialize`.
+#[objectspell::emitter]
+pub trait Handover {
+    async fn handed(link: objectspell::tokio::sync::mpsc::UnboundedSender<u32>);
+    async fn said(text: String);
+}
+
+#[objectspell::state]
+pub struct Handover {}
+
+#[test]
+fn every_declared_route_of_a_serialisable_emitter_is_serializable() {
+    assert!((reporter().serializable)("reported"));
+    assert!((reporter().serializable)("idled"));
+    assert!(!(reporter().serializable)("vanished"));
+}
+
+#[test]
+fn a_route_with_a_parameter_that_is_not_serialize_stays_local() {
+    let handover = encoders()
+        .find(|registration| registration.channel == "Handover")
+        .expect("Handover registers an encoder");
+    let (link, _) = objectspell::tokio::sync::mpsc::unbounded_channel::<u32>();
+
+    assert!(!(handover.serializable)("handed"));
+    assert!((handover.serializable)("said"));
+    let error = (handover.encode)(&Signal::new("Handover", "handed").with_param("link", link))
+        .err()
+        .expect("an error");
+    assert_eq!(error.to_string(), "Handover.handed: stays local: a parameter is not Serialize");
+}
 ```
 
 `objectspell/Cargo.toml`:
 ```toml
 [dependencies]
 # …existing…
+serde = { version = "1", optional = true }
 erased-serde = { version = "0.4", optional = true }
 
 [features]
 # Every emitter also registers an encoder for its signals; see `objectspell::encoding`.
-serde = ["dep:erased-serde"]
+serde = ["dep:serde", "dep:erased-serde"]
 
 [dev-dependencies]
 # …existing…
@@ -397,11 +554,14 @@ Expected: compile error, `could not find encoding in objectspell`.
 //! serialiser accepts: the arguments as a tuple, in declaration order. The format is the
 //! caller's choice.
 //!
-//! With the feature on, every emitter parameter in the binary must implement
-//! `serde::Serialize`.
+//! A route whose parameters are not all `serde::Serialize` gets no encoder: `serializable`
+//! reports it, and `encode` returns an error for it. That is decided where each emitter is
+//! declared, by autoref specialization on the tuple of its argument types, so components that
+//! hand each other channels or handles still compile.
 
 use std::any::Any;
 use std::fmt;
+use std::marker::PhantomData;
 
 use crate::signal::Signal;
 
@@ -422,6 +582,8 @@ pub struct EncoderRegistration {
     pub channel: &'static str,
     /// Its signals, in declaration order.
     pub routes: &'static [RouteParams],
+    /// Whether this declared signal's parameters are all `Serialize`; `false` for any other name.
+    pub serializable: fn(&str) -> bool,
     /// One of its signals, as a serialisable tuple of arguments.
     pub encode: fn(&Signal) -> Result<Encoded, EncodeError>,
 }
@@ -469,6 +631,69 @@ pub fn unknown_route(signal: &Signal) -> EncodeError {
         reason: "not a signal this channel declares".to_string(),
     }
 }
+
+/// The error for a signal with a parameter that is not `Serialize`.
+pub fn local_route(signal: &Signal) -> EncodeError {
+    EncodeError {
+        channel: signal.channel.clone(),
+        route: signal.route.clone(),
+        reason: "stays local: a parameter is not Serialize".to_string(),
+    }
+}
+
+/// Asks, where `__encoders!` expands, whether the argument tuple `T` is `Serialize`.
+///
+/// Called as `(&Probe::<T>(PhantomData)).boxed(..)`. Method lookup tries `Probe<T>` before
+/// `&Probe<T>`, so [`ViaSerde`] wins whenever its bound holds, and [`LocalOnly`] answers
+/// otherwise. `T` is concrete at the call, so this needs no unstable specialization.
+#[doc(hidden)]
+pub struct Probe<T>(pub PhantomData<T>);
+
+/// The answer for a `Serialize` argument tuple.
+#[doc(hidden)]
+pub trait ViaSerde {
+    /// The argument tuple.
+    type Args;
+    /// Whether the tuple can be encoded.
+    fn serializable(&self) -> bool;
+    /// The tuple, boxed for encoding, if it can be.
+    fn boxed(&self, args: Self::Args) -> Option<Encoded>;
+}
+
+impl<T: serde::Serialize + Send + Sync + 'static> ViaSerde for Probe<T> {
+    type Args = T;
+
+    fn serializable(&self) -> bool {
+        true
+    }
+
+    fn boxed(&self, args: T) -> Option<Encoded> {
+        Some(Box::new(args))
+    }
+}
+
+/// The answer for any other argument tuple.
+#[doc(hidden)]
+pub trait LocalOnly {
+    /// The argument tuple.
+    type Args;
+    /// Whether the tuple can be encoded.
+    fn serializable(&self) -> bool;
+    /// The tuple, boxed for encoding, if it can be.
+    fn boxed(&self, args: Self::Args) -> Option<Encoded>;
+}
+
+impl<T> LocalOnly for &Probe<T> {
+    type Args = T;
+
+    fn serializable(&self) -> bool {
+        false
+    }
+
+    fn boxed(&self, _args: T) -> Option<Encoded> {
+        None
+    }
+}
 ```
 
 - [ ] **Step 4: The module and both variants of `__encoders!`** — `objectspell/src/lib.rs`, after
@@ -496,11 +721,24 @@ macro_rules! __encoders {
             $crate::encoding::EncoderRegistration {
                 channel: $channel,
                 routes: &[$($crate::encoding::RouteParams { name: $route, params: &[$($param),*] }),*],
-                encode: |signal| match signal.route.as_str() {
-                    $($route => Ok(::std::boxed::Box::new((
-                        $($crate::encoding::argument::<$ty>(signal, $param)?,)*
-                    )) as $crate::encoding::Encoded),)*
-                    _ => Err($crate::encoding::unknown_route(signal)),
+                serializable: |route| {
+                    #[allow(unused_imports)]
+                    use $crate::encoding::{LocalOnly as _, ViaSerde as _};
+                    match route {
+                        $($route => (&$crate::encoding::Probe::<($($ty,)*)>(::core::marker::PhantomData))
+                            .serializable(),)*
+                        _ => false,
+                    }
+                },
+                encode: |signal| {
+                    #[allow(unused_imports)]
+                    use $crate::encoding::{LocalOnly as _, ViaSerde as _};
+                    match signal.route.as_str() {
+                        $($route => (&$crate::encoding::Probe::<($($ty,)*)>(::core::marker::PhantomData))
+                            .boxed(($($crate::encoding::argument::<$ty>(signal, $param)?,)*))
+                            .ok_or_else(|| $crate::encoding::local_route(signal)),)*
+                        _ => Err($crate::encoding::unknown_route(signal)),
+                    }
                 },
             }
         }
@@ -536,9 +774,9 @@ macro_rules! __encoders {
 cargo test -p objectspell --features serde
 cargo test --workspace
 ```
-Expected: with the feature, all pass, including 6 in `encoding`. Without it, all pass and
-`encoding` runs no tests. Every existing test emitter takes `String` or nothing, so all compile
-with the feature on.
+Expected: with the feature, all pass, including 8 in `encoding`. Without it, all pass and
+`encoding` runs no tests. An emitter with a parameter that is not `Serialize` (`Handover`)
+compiles either way.
 
 - [ ] **Step 7: Build for the browser and lint every combination**
 
@@ -547,6 +785,9 @@ cargo build -p objectspell --target wasm32-unknown-unknown --features serde
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p objectspell --all-targets --features serde -- -D warnings
 cargo clippy -p objectspell --target wasm32-unknown-unknown --features serde -- -D warnings
+cargo fmt --all --check
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p objectspell --features serde
 ```
 Expected: all clean.
 
@@ -556,8 +797,8 @@ Expected: all clean.
 ### Added
 
 - **The `serde` feature.** Every emitter also registers an encoder that turns one of its signals
-  into a serialisable tuple of arguments (`objectspell::encoding`). Off by default; with it on,
-  every emitter parameter must implement `serde::Serialize`.
+  into a serialisable tuple of arguments (`objectspell::encoding`). Off by default. A signal
+  with a parameter that is not `serde::Serialize` gets no encoder, and `serializable` says so.
 ```
 
 - [ ] **Step 9: Commit**
@@ -573,6 +814,7 @@ git commit -m "Add the serde feature: emitters register encoders"
 
 **Files:**
 - Create: `~/lab/portalcraft-rs/Cargo.toml`, `.cargo/config.toml`, `LICENSE`, `portalcraft/Cargo.toml`, `portalcraft/src/lib.rs`, `portalcraft/src/wire.rs`
+- Modify: `.gitignore`
 
 **Interfaces:**
 - Produces, in `portalcraft::wire` (all `pub`):
@@ -613,6 +855,13 @@ publish = false
 ```toml
 [target.wasm32-unknown-unknown]
 rustflags = ["--cfg=web_sys_unstable_apis"]
+```
+
+`.gitignore`: each demo's Trunk build lands in `examples/<demo>/browser/dist`, one level deeper
+than the existing `/examples/*/dist` reaches:
+```gitignore
+/target
+/examples/*/*/dist
 ```
 
 `LICENSE`: `cp ~/lab/objectspell-rs/LICENSE LICENSE`.
@@ -867,7 +1116,7 @@ Expected: 7 passed.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add -A Cargo.toml Cargo.lock .cargo LICENSE portalcraft
+git add -A Cargo.toml Cargo.lock .cargo .gitignore LICENSE portalcraft
 git commit -m "Add the workspace and the wire format"
 ```
 
@@ -890,6 +1139,8 @@ git commit -m "Add the workspace and the wire format"
   - `exportable() -> impl Iterator<Item = &'static EncoderRegistration>`: every encoder except
     the `Connector`'s;
   - `spec_of(channel: &str, routes: &[RouteParams]) -> ChannelSpec`;
+  - `export_spec(&EncoderRegistration) -> ChannelSpec`: the same, keeping only the routes that
+    cross (`serializable`);
   - `encode(&EncoderRegistration, &Signal) -> Result<Vec<u8>, CodecError>`;
   - `decode_args<T: DeserializeOwned>(channel: &str, route: &str, &[u8]) -> Result<T, CodecError>`;
   - `unknown_route(channel: &str, route: &str) -> CodecError`;
@@ -897,7 +1148,8 @@ git commit -m "Add the workspace and the wire format"
 - Produces `crate::handshake::agree(ours: &Hello, theirs: &Hello) -> Result<Agreement, String>`,
   where `Agreement { send: BTreeSet<String>, receive: BTreeSet<String>, unmatched: Vec<String> }`.
 - Produces `crate::testing` (tests only), with three helpers:
-  - `BELL: EncoderRegistration`, which is local, with `rang(times: u32)`;
+  - `BELL: EncoderRegistration`, which is local, with `rang(times: u32)` and `wired(rope)`,
+    which stays local;
   - `PINGER: ContractRegistration`, which is remote, with `pinged(n: u32)` and `armed()`;
   - `spec(channel, &[(route, &[params])]) -> ChannelSpec`.
 
@@ -913,12 +1165,18 @@ use objectspell::Signal;
 use crate::registry::{decode_args, unknown_route, ContractRegistration};
 use crate::wire::{ChannelSpec, RouteSig};
 
-/// A local component's encoder, as objectspell's `serde` feature registers it.
+/// A local component's encoder, as objectspell's `serde` feature registers it. `wired` hands
+/// over something that is not `Serialize`, so it stays local.
 pub(crate) static BELL: EncoderRegistration = EncoderRegistration {
     channel: "Bell",
-    routes: &[RouteParams { name: "rang", params: &["times"] }],
+    routes: &[
+        RouteParams { name: "rang", params: &["times"] },
+        RouteParams { name: "wired", params: &["rope"] },
+    ],
+    serializable: |route| route == "rang",
     encode: |signal| match signal.route.as_str() {
         "rang" => Ok(Box::new((argument::<u32>(signal, "times")?,)) as Encoded),
+        "wired" => Err(objectspell::encoding::local_route(signal)),
         _ => Err(objectspell::encoding::unknown_route(signal)),
     },
 };
@@ -972,8 +1230,8 @@ mod tests {
     }
 
     #[test]
-    fn a_local_channel_has_the_same_kind_of_spec() {
-        assert_eq!(spec_of(BELL.channel, BELL.routes), spec("Bell", &[("rang", &["times"])]));
+    fn a_local_channel_exports_only_the_routes_that_cross() {
+        assert_eq!(export_spec(&BELL), spec("Bell", &[("rang", &["times"])]));
     }
 
     #[test]
@@ -1151,6 +1409,13 @@ pub fn contracts() -> impl Iterator<Item = &'static ContractRegistration> {
 /// whose lifecycle signals stay in their own subsystem.
 pub fn exportable() -> impl Iterator<Item = &'static EncoderRegistration> {
     objectspell::encoding::encoders().filter(|registration| registration.channel != "Connector")
+}
+
+/// A local channel as a peer sees it: only the routes that cross.
+pub fn export_spec(registration: &EncoderRegistration) -> ChannelSpec {
+    let mut spec = spec_of(registration.channel, registration.routes);
+    spec.routes.retain(|route| (registration.serializable)(&route.name));
+    spec
 }
 
 /// A channel as a peer sees it, routes sorted by name.
@@ -1601,19 +1866,21 @@ git commit -m "Add the contract macro"
 - Modify: `portalcraft/src/lib.rs`, `portalcraft/src/testing.rs`
 
 **Interfaces:**
-- Consumes: `registry::{ContractRegistration, EncoderRegistration, encode, spec_of}`,
+- Consumes: `registry::{ContractRegistration, EncoderRegistration, encode, export_spec}`,
   `wire::{Hello, Envelope, Message, PROTOCOL}`, and the fixtures.
 - Produces `crate::stand_in`:
   - `Injector`: `Clone`, with `new(&'static str)`, `channel()`, `emit(&self, Signal)` and
     `connect(&self, UnboundedSender<Signal>)`;
   - `StandIn::new(&'static ContractRegistration, Injector)`, which implements `AnyState`.
 - Produces `crate::hub`:
-  - `PORTAL = "Portal"` and `PORTAL_ROUTES = &["closed", "opened"]`;
+  - `PORTAL = "Portal"` and `PORTAL_ROUTES`: `&["closed", "listening", "opened"]` natively,
+    `&["closed", "opened"]` on wasm32;
   - `Hub` (`Clone`), with these methods:
     - `new(local: Vec<&'static EncoderRegistration>, remote: Vec<(&'static ContractRegistration, Injector)>, portal: Injector)`;
     - `hello(&self) -> &Hello`;
     - `open(&self, sends: BTreeSet<String>, outbound: UnboundedSender<Vec<u8>>) -> u64`;
     - `close(&self, id, reason: &str)` and `fail(&self, reason: &str)`;
+    - natively, `listening(&self, addr: String, cert_digest: Vec<u8>)`;
     - `sessions(&self) -> usize`;
     - `export(&self, &Signal)`;
     - `deliver(&self, Envelope, receive: &BTreeSet<String>) -> Result<(), String>`;
@@ -1674,7 +1941,7 @@ mod tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{receiver_of, BELL, PINGER};
+    use crate::testing::{receiver_of, spec, BELL, PINGER};
     use crate::wire::FrameDecoder;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
@@ -1716,7 +1983,17 @@ mod tests {
 
         assert_eq!(hello.protocol, PROTOCOL);
         assert_eq!(hello.imports, [PINGER.spec()]);
-        assert_eq!(hello.exports, [spec_of(BELL.channel, BELL.routes)]);
+        assert_eq!(hello.exports, [spec("Bell", &[("rang", &["times"])])]);
+    }
+
+    #[test]
+    fn a_route_that_stays_local_is_never_sent() {
+        let Fixture { hub, .. } = fixture();
+        let (_, mut frames) = open(&hub, &["Bell"]);
+
+        hub.export(&Signal::new("Bell", "wired").with_param("rope", ()));
+
+        assert!(frames.try_recv().is_err());
     }
 
     #[test]
@@ -1776,6 +2053,19 @@ mod tests {
         assert_eq!(closed.param::<String>("reason"), Some("gone".to_string()));
         assert!(lifecycle.try_recv().is_err(), "a session closes once");
         assert_eq!(hub.sessions(), 0);
+    }
+
+    #[test]
+    fn listening_is_reported_on_the_portal_channel() {
+        let Fixture { hub, portal, .. } = fixture();
+        let mut lifecycle = receiver_of(&portal);
+
+        hub.listening("127.0.0.1:4433".to_string(), vec![7; 32]);
+
+        let listening = lifecycle.try_recv().unwrap();
+        assert_eq!(listening.route, "listening");
+        assert_eq!(listening.param::<String>("addr"), Some("127.0.0.1:4433".to_string()));
+        assert_eq!(listening.param::<Vec<u8>>("cert_digest"), Some(vec![7; 32]));
     }
 
     #[test]
@@ -1962,14 +2252,18 @@ use objectspell::Signal;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
-use crate::registry::{encode, spec_of, ContractRegistration, EncoderRegistration};
+use crate::registry::{encode, export_spec, ContractRegistration, EncoderRegistration};
 use crate::stand_in::Injector;
 use crate::wire::{ChannelSpec, Envelope, Hello, Message, PROTOCOL};
 
 /// The Portal's own channel: session lifecycle, local to each subsystem.
 pub(crate) const PORTAL: &str = "Portal";
 
-/// Its routes: `opened()` and `closed(reason: String)`.
+/// Its routes: `opened()` and `closed(reason: String)`, and on a server
+/// `listening(addr: String, cert_digest: Vec<u8>)`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const PORTAL_ROUTES: &[&str] = &["closed", "listening", "opened"];
+#[cfg(target_arch = "wasm32")]
 pub(crate) const PORTAL_ROUTES: &[&str] = &["closed", "opened"];
 
 #[derive(Clone)]
@@ -2010,7 +2304,7 @@ impl Hub {
         let hello = Hello {
             protocol: PROTOCOL,
             imports: sorted(remote.iter().map(|(contract, _)| contract.spec()).collect()),
-            exports: sorted(local.iter().map(|r| spec_of(r.channel, r.routes)).collect()),
+            exports: sorted(local.iter().map(|r| export_spec(r)).collect()),
         };
 
         Self {
@@ -2052,11 +2346,22 @@ impl Hub {
         }
     }
 
-    /// Emit `Portal.closed(reason)` for a session that never opened.
+    /// Emit `Portal.closed(reason)` for a session that never opened, or a Portal that could not
+    /// listen or dial.
     pub(crate) fn fail(&self, reason: &str) {
         self.shared
             .portal
             .emit(Signal::new(PORTAL, "closed").with_param("reason", reason.to_string()));
+    }
+
+    /// Emit `Portal.listening(addr, cert_digest)`: the server is bound.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn listening(&self, addr: String, cert_digest: Vec<u8>) {
+        self.shared.portal.emit(
+            Signal::new(PORTAL, "listening")
+                .with_param("addr", addr)
+                .with_param("cert_digest", cert_digest),
+        );
     }
 
     #[cfg(test)]
@@ -2065,11 +2370,15 @@ impl Hub {
     }
 
     /// Send a local signal to every session that imports its channel. Encoded once, and only
-    /// if someone wants it; a signal that cannot be encoded or framed is dropped and logged.
+    /// if someone wants it; a signal that cannot be encoded or framed is dropped and logged. A
+    /// route that stays local is skipped quietly: no peer can have agreed to it.
     pub(crate) fn export(&self, signal: &Signal) {
         let Some(registration) = self.shared.local.get(signal.channel.as_str()) else {
             return;
         };
+        if !(registration.serializable)(&signal.route) {
+            return;
+        }
 
         let targets: Vec<UnboundedSender<Vec<u8>>> = self
             .lock()
@@ -2146,7 +2455,7 @@ impl Hub {
 - [ ] **Step 7: Run the tests**
 
 Run: `cargo test -p portalcraft`
-Expected: all pass (2 stand-in + 11 hub, plus the earlier ones).
+Expected: all pass (2 stand-in + 13 hub, plus the earlier ones).
 
 - [ ] **Step 8: Commit**
 
@@ -2166,7 +2475,8 @@ git commit -m "Add stand-ins and the hub that routes signals between sessions"
 **Interfaces:**
 - Consumes: `Hub` (Task 6), `handshake::agree` (Task 4), `wire::Message`.
 - Produces `crate::session`:
-  - `Inbound = UnboundedReceiver<Result<Vec<u8>, String>>`;
+  - `Inbound = UnboundedReceiver<Result<Vec<u8>, Ending>>`: frame payloads, or how the transport
+    ended (`Peer` when its stream or connection ended, `Refused` when the peer broke the framing);
   - `Ending::{Peer(String), Refused(String), Shutdown}` with `reason(&self) -> &str`;
   - `run(hub: &Hub, inbound: &mut Inbound, outbound: UnboundedSender<Vec<u8>>) -> Ending`, where
     `outbound` carries complete frames.
@@ -2178,7 +2488,7 @@ git commit -m "Add stand-ins and the hub that routes signals between sessions"
 mod tests {
     use super::*;
     use crate::hub::PORTAL;
-    use crate::registry::spec_of;
+    use crate::registry::export_spec;
     use crate::stand_in::Injector;
     use crate::testing::{receiver_of, spec, BELL, PINGER};
     use crate::wire::{Envelope, FrameDecoder, Hello, PROTOCOL};
@@ -2186,7 +2496,7 @@ mod tests {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
     struct Peer {
-        to_session: UnboundedSender<Result<Vec<u8>, String>>,
+        to_session: UnboundedSender<Result<Vec<u8>, Ending>>,
         from_session: UnboundedReceiver<Vec<u8>>,
     }
 
@@ -2221,7 +2531,7 @@ mod tests {
     fn peer_hello(pinger_param: &str) -> Message {
         Message::Hello(Hello {
             protocol: PROTOCOL,
-            imports: vec![spec_of(BELL.channel, BELL.routes)],
+            imports: vec![export_spec(&BELL)],
             exports: vec![spec("Pinger", &[("armed", &[]), ("pinged", &[pinger_param])])],
         })
     }
@@ -2327,7 +2637,7 @@ mod tests {
         greeted(&mut peer).await;
         assert_eq!(lifecycle.recv().await.unwrap().route, "opened");
 
-        peer.to_session.send(Err("connection reset".into())).unwrap();
+        peer.to_session.send(Err(Ending::Peer("connection reset".into()))).unwrap();
 
         assert!(matches!(session.await.unwrap(), Ending::Peer(reason) if reason == "connection reset"));
         assert_eq!(
@@ -2366,9 +2676,10 @@ Expected: compile errors (`run`, `Ending` not found).
 ```rust
 //! One session with one peer, whatever carries its frames.
 //!
-//! The transport turns its stream into two pipes: frame payloads in, complete frames out. Both
-//! sides say hello; if the hellos agree, signals flow until either side stops or the Portal shuts
-//! down. Anything unexpected from the peer ends the session — never the program.
+//! The transport turns its stream into two pipes: frame payloads in, complete frames out. It also
+//! says how its stream ended: closed, or broken by a bad frame. Both sides say hello; if the
+//! hellos agree, signals flow until either side stops or the Portal shuts down. Anything
+//! unexpected from the peer ends the session — never the program.
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -2376,8 +2687,9 @@ use crate::handshake::{self, Agreement};
 use crate::hub::Hub;
 use crate::wire::Message;
 
-/// Frame payloads from the peer, or the transport's reason for ending.
-pub(crate) type Inbound = UnboundedReceiver<Result<Vec<u8>, String>>;
+/// Frame payloads from the peer, then how the transport ended: [`Ending::Peer`] when its stream
+/// or connection ended, [`Ending::Refused`] when the peer broke the framing.
+pub(crate) type Inbound = UnboundedReceiver<Result<Vec<u8>, Ending>>;
 
 /// Why a session ended.
 #[derive(Debug)]
@@ -2463,7 +2775,7 @@ async fn greet(
 async fn next(inbound: &mut Inbound) -> Result<Message, Ending> {
     match inbound.recv().await {
         None => Err(Ending::Peer("the connection closed".to_string())),
-        Some(Err(reason)) => Err(Ending::Peer(reason)),
+        Some(Err(ending)) => Err(ending),
         Some(Ok(payload)) => Message::from_payload(&payload).map_err(Ending::Refused),
     }
 }
@@ -2489,20 +2801,24 @@ git commit -m "Add sessions: hello, agreement, signals both ways and shutdown"
 - Create:
   - library: `portalcraft/src/portal.rs`, `portalcraft/src/native.rs`;
   - tests: `portalcraft/tests/common/mod.rs`, `portalcraft/tests/wiring.rs`,
-    `portalcraft/tests/native_session.rs`, `portalcraft/tests/shutdown.rs`.
+    `portalcraft/tests/portal_wiring.rs`, `portalcraft/tests/native_session.rs`,
+    `portalcraft/tests/shutdown.rs`.
 - Modify: `portalcraft/src/lib.rs`, `portalcraft/Cargo.toml`
 
 **Interfaces:**
 - Consumes: `Hub`, `Injector`, `StandIn`, `session::{run, Ending}`,
   `registry::{contracts, exportable}`, `wire::FrameDecoder`, and from objectspell
-  `ListenerHandle`, `AnyState` and `connector::Connectable`.
+  `ListenerHandle`, `AnyState`, `StateCore`, `SignalDispatcher`, `DispatcherRegistration` and
+  `connector::Connectable`.
 - Produces, as public API:
-  - `portalcraft::Portal: Connectable`;
-  - natively, `Portal::new(addr: impl ToSocketAddrs) -> io::Result<Portal>`,
-    `Portal::cert_digest(&self) -> [u8; 32]` and
-    `Portal::local_addr(&self) -> io::Result<SocketAddr>`.
-- Produces `crate::native::{Config, run(config, hub, stop: oneshot::Receiver<()>)}`. Task 9 gives
-  `crate::browser` the same shape.
+  - `portalcraft::Portal: Connectable + Default`, with `Portal::new() -> Portal`. It is an
+    objectspell state: `#[objectspell::receiver] impl Web for Portal` in an application runs on
+    it and is validated like any receiver;
+  - natively, `Portal::listen(&mut self, addr: String)`, which emits
+    `Portal.listening(addr, cert_digest)` once bound, or `Portal.closed(reason)`.
+- Produces, in `crate::portal`, `Running { stop: oneshot::Sender<()>, network: ListenerHandle }`
+  and the field `Portal::running: Option<Running>`, which `native::listen` and, in Task 9,
+  `browser::dial` fill.
 
 - [ ] **Step 1: Dependencies** — `portalcraft/Cargo.toml`
 
@@ -2516,26 +2832,87 @@ tokio = { version = "1", features = ["sync", "macros", "rt", "time"] }
 
 ```rust
 //! A hand-scripted WebTransport client standing in for a browser, and helpers around it.
+//!
+//! Every topology in a binary that uses this module must connect a [`setup`]: the receiver
+//! below, written on the Portal, listens to it.
 
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use portalcraft::Portal;
 use portalcraft::wire::{ChannelSpec, FrameDecoder, Message, RouteSig};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use wtransport::endpoint::endpoint_side::Client;
 use wtransport::tls::Sha256Digest;
 use wtransport::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 
 pub const WAIT: Duration = Duration::from_secs(5);
 
-/// A server Portal on a free local port: the Portal, its port and its certificate digest.
-pub fn server() -> (Portal, u16, [u8; 32]) {
-    let portal = Portal::new("127.0.0.1:0").unwrap();
-    let port = portal.local_addr().unwrap().port();
-    let digest = portal.cert_digest();
-    (portal, port, digest)
+pub mod setup {
+    //! setup -- tells the Portal to listen on a free port, and reports where it did
+
+    use tokio::sync::mpsc::UnboundedSender;
+
+    #[objectspell::emitter]
+    pub trait Setup {
+        async fn configured(addr: String);
+    }
+
+    #[objectspell::state]
+    pub struct Setup {
+        pub bound: Option<UnboundedSender<(u16, [u8; 32])>>,
+    }
+
+    #[objectspell::receiver]
+    impl Connector for Setup {
+        async fn connected(&self) {
+            self.configured("127.0.0.1:0".to_string()).await;
+        }
+
+        async fn disconnected(&self) {}
+    }
+
+    #[objectspell::receiver]
+    impl Portal for Setup {
+        async fn listening(&self, addr: String, cert_digest: Vec<u8>) {
+            let port = addr.parse::<std::net::SocketAddr>().unwrap().port();
+            if let Some(bound) = &self.bound {
+                let _ = bound.send((port, cert_digest.try_into().unwrap()));
+            }
+        }
+
+        async fn opened(&self) {}
+
+        async fn closed(&self, _reason: String) {}
+    }
+}
+
+mod portal {
+    //! portal -- the receiver an application writes on its Portal
+
+    use portalcraft::Portal;
+
+    #[objectspell::receiver]
+    impl Setup for Portal {
+        async fn configured(&mut self, addr: String) {
+            self.listen(addr);
+        }
+    }
+}
+
+/// A `Setup` to connect with a server Portal, and where that Portal will listen.
+pub fn setup() -> (setup::Setup, UnboundedReceiver<(u16, [u8; 32])>) {
+    let (bound, listening) = unbounded_channel();
+    (setup::Setup::init(Some(bound)), listening)
+}
+
+/// The port and certificate digest, once the Portal listens.
+pub async fn listening(bound: &mut UnboundedReceiver<(u16, [u8; 32])>) -> (u16, [u8; 32]) {
+    tokio::time::timeout(WAIT, bound.recv())
+        .await
+        .expect("the Portal did not listen within 5 s")
+        .unwrap()
 }
 
 pub fn spec(channel: &str, route: &str, params: &[&str]) -> ChannelSpec {
@@ -2639,10 +3016,8 @@ mod display {
 
 #[tokio::test]
 async fn a_receiver_missing_part_of_a_contract_is_rejected() {
-    let portal = Portal::new("127.0.0.1:0").unwrap();
-
     let error = Connector::new()
-        .connect((display::Display::default(), portal))
+        .connect((display::Display::default(), Portal::new()))
         .await
         .unwrap_err();
 
@@ -2654,6 +3029,56 @@ async fn a_receiver_missing_part_of_a_contract_is_rejected() {
 }
 ```
 
+`portalcraft/tests/portal_wiring.rs`:
+```rust
+//! A receiver written on the Portal is validated like any other.
+//!
+//! Its own file, for the same reason as `wiring.rs`.
+
+use objectspell::{Connector, WiringError};
+use portalcraft::Portal;
+
+mod dial {
+    //! dial -- local; configures the Portal
+
+    #[objectspell::emitter]
+    pub trait Dial {
+        async fn configured(addr: String);
+        async fn retried();
+    }
+
+    #[objectspell::state]
+    pub struct Dial {}
+}
+
+mod portal {
+    //! portal -- forgets one of Dial's signals
+
+    use portalcraft::Portal;
+
+    #[objectspell::receiver]
+    impl Dial for Portal {
+        async fn configured(&mut self, addr: String) {
+            self.listen(addr);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_receiver_on_the_portal_missing_part_of_its_channel_is_rejected() {
+    let error = Connector::new()
+        .connect((dial::Dial::default(), Portal::new()))
+        .await
+        .unwrap_err();
+
+    let WiringError::MissingRoutes { component, channel, missing } = error else {
+        panic!("expected MissingRoutes, got {error}");
+    };
+    assert_eq!((component.as_str(), channel.as_str()), ("Portal", "Dial"));
+    assert_eq!(missing, ["retried"]);
+}
+```
+
 - [ ] **Step 4: Write the failing session tests** — `portalcraft/tests/native_session.rs`
 
 ```rust
@@ -2661,8 +3086,9 @@ async fn a_receiver_missing_part_of_a_contract_is_rejected() {
 
 mod common;
 
-use common::{server, spec, Peer, WAIT};
+use common::{listening, setup, spec, Peer, WAIT};
 use objectspell::Connector;
+use portalcraft::Portal;
 use portalcraft::wire::{Envelope, Hello, Message, PROTOCOL};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
@@ -2679,6 +3105,8 @@ mod beacon {
 
     #[objectspell::receiver]
     impl Portal for Beacon {
+        async fn listening(&self, _addr: String, _cert_digest: Vec<u8>) {}
+
         async fn opened(&self) {
             self.pinged(7).await;
         }
@@ -2729,6 +3157,8 @@ mod probe {
 
     #[objectspell::receiver]
     impl Portal for Probe {
+        async fn listening(&self, _addr: String, _cert_digest: Vec<u8>) {}
+
         async fn opened(&self) {}
 
         async fn closed(&self, reason: String) {
@@ -2752,16 +3182,34 @@ async fn next_seen(seen: &mut UnboundedReceiver<Seen>) -> Seen {
 }
 
 #[tokio::test]
+async fn a_receiver_written_on_the_portal_makes_it_listen() {
+    let (setup, mut bound) = setup();
+    let topology = Connector::new().connect((setup, Portal::new()));
+
+    let script = async {
+        let (port, _digest) = listening(&mut bound).await;
+        assert_ne!(port, 0, "the address actually bound");
+    };
+
+    tokio::select! {
+        result = topology => panic!("the topology stopped: {result:?}"),
+        () = script => {}
+    }
+}
+
+#[tokio::test]
 async fn signals_cross_both_ways_between_a_server_and_a_peer() {
-    let (portal, port, digest) = server();
+    let (setup, mut bound) = setup();
     let (seen_tx, mut seen) = unbounded_channel();
     let topology = Connector::new().connect((
         beacon::Beacon::default(),
         probe::Probe::init(Some(seen_tx)),
-        portal,
+        setup,
+        Portal::new(),
     ));
 
     let script = async {
+        let (port, digest) = listening(&mut bound).await;
         let mut peer = Peer::dial(port, digest).await;
         peer.say(client_hello("n")).await;
 
@@ -2770,7 +3218,11 @@ async fn signals_cross_both_ways_between_a_server_and_a_peer() {
             Some(Message::Hello(Hello {
                 protocol: PROTOCOL,
                 imports: vec![spec("Echo", "echoed", &["n"])],
-                exports: vec![spec("Beacon", "pinged", &["n"])],
+                // Setup's signal can cross too; no peer imports it.
+                exports: vec![
+                    spec("Beacon", "pinged", &["n"]),
+                    spec("Setup", "configured", &["addr"]),
+                ],
             }))
         );
         assert_eq!(
@@ -2799,15 +3251,17 @@ async fn signals_cross_both_ways_between_a_server_and_a_peer() {
 
 #[tokio::test]
 async fn a_peer_declaring_a_contract_differently_is_refused() {
-    let (portal, port, digest) = server();
+    let (setup, mut bound) = setup();
     let (seen_tx, mut seen) = unbounded_channel();
     let topology = Connector::new().connect((
         beacon::Beacon::default(),
         probe::Probe::init(Some(seen_tx)),
-        portal,
+        setup,
+        Portal::new(),
     ));
 
     let script = async {
+        let (port, digest) = listening(&mut bound).await;
         let mut peer = Peer::dial(port, digest).await;
         peer.say(client_hello("count")).await;
 
@@ -2824,16 +3278,18 @@ async fn a_peer_declaring_a_contract_differently_is_refused() {
 }
 
 #[tokio::test]
-async fn a_peer_that_vanishes_is_closed_on_the_server() {
-    let (portal, port, digest) = server();
+async fn a_peer_that_closes_is_closed_on_the_server() {
+    let (setup, mut bound) = setup();
     let (seen_tx, mut seen) = unbounded_channel();
     let topology = Connector::new().connect((
         beacon::Beacon::default(),
         probe::Probe::init(Some(seen_tx)),
-        portal,
+        setup,
+        Portal::new(),
     ));
 
     let script = async {
+        let (port, digest) = listening(&mut bound).await;
         let mut peer = Peer::dial(port, digest).await;
         peer.say(client_hello("n")).await;
         peer.hear().await;
@@ -2861,8 +3317,9 @@ async fn a_peer_that_vanishes_is_closed_on_the_server() {
 
 mod common;
 
-use common::{server, spec, Peer, WAIT};
+use common::{listening, setup, spec, Peer, WAIT};
 use objectspell::Connector;
+use portalcraft::Portal;
 use portalcraft::wire::{Envelope, Hello, Message, PROTOCOL};
 
 mod finale {
@@ -2906,10 +3363,11 @@ mod connector {
 
 #[tokio::test]
 async fn a_signal_emitted_just_before_disconnecting_still_reaches_the_peer() {
-    let (portal, port, digest) = server();
-    let topology = Connector::new().connect((finale::Finale::default(), portal));
+    let (setup, mut bound) = setup();
+    let topology = Connector::new().connect((finale::Finale::default(), setup, Portal::new()));
 
     let script = async {
+        let (port, digest) = listening(&mut bound).await;
         let mut peer = Peer::dial(port, digest).await;
         peer.say(Message::Hello(Hello {
             protocol: PROTOCOL,
@@ -2974,7 +3432,7 @@ pub mod __private {
 }
 ```
 
-Run: `cargo test -p portalcraft --test wiring --test native_session --test shutdown`
+Run: `cargo test -p portalcraft --test wiring --test portal_wiring --test native_session --test shutdown`
 Expected: compile errors (the `portal` and `native` modules are missing).
 
 - [ ] **Step 7: Implement `portal.rs`**
@@ -2982,22 +3440,18 @@ Expected: compile errors (the `portal` and `native` modules are missing).
 ```rust
 //! The Portal: the component that carries a subsystem's signals to and from its peers.
 
+use std::any::{Any, TypeId};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Arc;
 
 use objectspell::connector::Connectable;
-use objectspell::{AnyState, ListenerHandle, Signal};
+use objectspell::tokio::sync::Mutex;
+use objectspell::{AnyState, DispatcherRegistration, ListenerHandle, Signal, SignalDispatcher, StateCore};
 use tokio::sync::{mpsc, oneshot};
 
-#[cfg(target_arch = "wasm32")]
-use crate::browser as net;
 use crate::hub::{Hub, PORTAL, PORTAL_ROUTES};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::native as net;
-use crate::registry::{contracts, exportable};
+use crate::registry::{contracts, exportable, ContractRegistration};
 use crate::stand_in::{Injector, StandIn};
-
-const CONNECTOR: &str = "Connector";
 
 /// Carries this subsystem's signals to and from its peers.
 ///
@@ -3005,70 +3459,156 @@ const CONNECTOR: &str = "Connector";
 /// (`#[portalcraft::emitter]`) compiled into this binary, so remote components are never listed.
 /// It sends every local signal a peer imports.
 ///
-/// It also emits, per session, on its own channel `Portal`: `opened()` once the peers' hellos
-/// agree, and `closed(reason: String)` when the session ends (also for one refused before it
-/// opened). A signal no peer imports is dropped, so a component that needs a peer should act on
-/// `opened`.
+/// It starts when told where. Write a receiver on it, such as `impl Web for Portal`, that calls
+/// `listen(addr)` on a server or `dial(url, cert_digest)` in a browser. That receiver is
+/// validated like any other.
+///
+/// It emits on its own channel, `Portal`: per session, `opened()` once the peers' hellos agree
+/// and `closed(reason: String)` when the session ends. `closed` also reports a session refused
+/// before it opened, and a failed `listen` or `dial`. A server Portal also emits
+/// `listening(addr: String, cert_digest: Vec<u8>)` once bound. A signal no peer imports is
+/// dropped, so a component that needs a peer should act on `opened`.
 pub struct Portal {
-    pub(crate) net: net::Config,
+    pub(crate) hub: Hub,
+    /// The Portal's own channel, shared with the hub.
+    injector: Injector,
+    remote: Vec<(&'static ContractRegistration, Injector)>,
+    /// Set by `listen` or `dial`.
+    pub(crate) running: Option<Running>,
+}
+
+/// A network that `listen` or `dial` started.
+pub(crate) struct Running {
+    pub(crate) stop: oneshot::Sender<()>,
+    pub(crate) network: ListenerHandle,
+}
+
+impl Portal {
+    /// A Portal that has not started; see [`Portal`].
+    pub fn new() -> Self {
+        let injector = Injector::new(PORTAL);
+        let remote: Vec<_> =
+            contracts().map(|contract| (contract, Injector::new(contract.channel))).collect();
+        let hub = Hub::new(exportable().collect(), remote.clone(), injector.clone());
+        Self { hub, injector, remote, running: None }
+    }
+}
+
+impl Default for Portal {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Connectable for Portal {
     fn into_states(self, states: &mut Vec<Box<dyn AnyState>>) {
-        let portal = Injector::new(PORTAL);
-
-        let mut remote = Vec::new();
-        for contract in contracts() {
-            let injector = Injector::new(contract.channel);
+        for (contract, injector) in &self.remote {
             states.push(Box::new(StandIn::new(contract, injector.clone())));
-            remote.push((contract, injector));
         }
 
-        let local: Vec<_> = exportable().collect();
-        let channels = local.iter().map(|registration| registration.channel.to_string()).collect();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let hub = self.hub.clone();
+        let injector = self.injector.clone();
+        let portal = Arc::new(Mutex::new(self));
+        let mut core = StateCore::new();
 
-        states.push(Box::new(PortalState {
-            hub: Hub::new(local, remote, portal.clone()),
-            injector: portal,
-            channels,
-            tx,
-            rx: Mutex::new(Some(rx)),
-            net: Mutex::new(Some(self.net)),
-        }));
+        // What the application wrote on the Portal, as `#[objectspell::state]` attaches it.
+        let any = Arc::clone(&portal) as Arc<dyn Any + Send + Sync>;
+        for registration in objectspell::inventory::iter::<DispatcherRegistration> {
+            if (registration.target_type)() == TypeId::of::<Portal>() {
+                (registration.register)(&mut core, Arc::clone(&any));
+            }
+        }
+        // Only that is validated. The dispatchers below handle signals generically, and must not
+        // make an emitter that is compiled in but not connected a wiring error.
+        let declared = core.declared_routes().clone();
+
+        // Every route of every local channel, so none is reported unhandled; the hub skips the
+        // ones that stay local.
+        for registration in exportable() {
+            for route in registration.routes {
+                if !(registration.serializable)(route.name) {
+                    let (channel, name) = (registration.channel, route.name);
+                    tracing::info!("{channel}.{name} stays local: a parameter is not Serialize");
+                }
+                core.register(Box::new(Export {
+                    channel: registration.channel,
+                    route: route.name,
+                    hub: hub.clone(),
+                }));
+            }
+        }
+        // Ahead of the built-in receiver, which stops the listener.
+        core.register(Box::new(Shutdown { portal }));
+        core.install_connector_receiver();
+
+        states.push(Box::new(PortalState { core: Mutex::new(core), declared, injector }));
+    }
+}
+
+/// Sends one local route to the sessions that import its channel.
+struct Export {
+    channel: &'static str,
+    route: &'static str,
+    hub: Hub,
+}
+
+#[objectspell::async_trait]
+impl SignalDispatcher for Export {
+    fn channel(&self) -> &'static str {
+        self.channel
+    }
+
+    fn route(&self) -> &'static str {
+        self.route
+    }
+
+    async fn dispatch(&self, signal: &Signal) {
+        self.hub.export(signal);
+    }
+}
+
+/// On `Connector.disconnected`, lets the network send what is queued before it stops.
+struct Shutdown {
+    portal: Arc<Mutex<Portal>>,
+}
+
+#[objectspell::async_trait]
+impl SignalDispatcher for Shutdown {
+    fn channel(&self) -> &'static str {
+        "Connector"
+    }
+
+    fn route(&self) -> &'static str {
+        "disconnected"
+    }
+
+    async fn dispatch(&self, _signal: &Signal) {
+        let running = self.portal.lock().await.running.take();
+        if let Some(Running { stop, network }) = running {
+            let _ = stop.send(());
+            network.finished().await;
+        }
     }
 }
 
 struct PortalState {
-    hub: Hub,
+    core: Mutex<StateCore>,
+    declared: HashMap<String, BTreeSet<String>>,
     injector: Injector,
-    /// Every local channel that can cross. Wiring links the Portal to whichever are connected.
-    channels: Vec<String>,
-    tx: mpsc::UnboundedSender<Signal>,
-    rx: Mutex<Option<mpsc::UnboundedReceiver<Signal>>>,
-    net: Mutex<Option<net::Config>>,
-}
-
-fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
-    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 #[objectspell::async_trait]
 impl AnyState for PortalState {
     async fn start_listener(&self) -> Option<ListenerHandle> {
-        let rx = take(&self.rx)?;
-        let config = take(&self.net)?;
-        Some(ListenerHandle::spawn(listen(rx, self.hub.clone(), config)))
+        self.core.lock().await.spawn_listener()
     }
 
     async fn sender(&self) -> Option<mpsc::UnboundedSender<Signal>> {
-        Some(self.tx.clone())
+        Some(self.core.lock().await.sender())
     }
 
     async fn channels(&self) -> Vec<String> {
-        let mut channels = self.channels.clone();
-        channels.push(CONNECTOR.to_string());
-        channels
+        self.core.lock().await.channels()
     }
 
     async fn emitter_name(&self) -> String {
@@ -3079,10 +3619,8 @@ impl AnyState for PortalState {
         PORTAL_ROUTES.to_vec()
     }
 
-    /// Nothing declared: the Portal handles any signal generically, and must not make an
-    /// emitter that is compiled in but not connected a wiring error.
     async fn declared_routes(&self) -> HashMap<String, BTreeSet<String>> {
-        HashMap::new()
+        self.declared.clone()
     }
 
     async fn broadcast(&self, signal: Signal) {
@@ -3093,33 +3631,6 @@ impl AnyState for PortalState {
         self.injector.connect(sender);
     }
 }
-
-/// Start the network on `connected`, export every local signal, and on `disconnected` let the
-/// network send what is queued before it stops.
-async fn listen(mut rx: mpsc::UnboundedReceiver<Signal>, hub: Hub, config: net::Config) {
-    let mut pending = Some(config);
-    let mut running: Option<(oneshot::Sender<()>, ListenerHandle)> = None;
-
-    while let Some(signal) = rx.recv().await {
-        match (signal.channel.as_str(), signal.route.as_str()) {
-            (CONNECTOR, "connected") => {
-                if let Some(config) = pending.take() {
-                    let (stop, stopped) = oneshot::channel();
-                    let network = ListenerHandle::spawn(net::run(config, hub.clone(), stopped));
-                    running = Some((stop, network));
-                }
-            }
-            (CONNECTOR, "disconnected") => {
-                if let Some((stop, network)) = running.take() {
-                    let _ = stop.send(());
-                    network.finished().await;
-                }
-                break;
-            }
-            _ => hub.export(&signal),
-        }
-    }
-}
 ```
 
 - [ ] **Step 8: Implement `native.rs`**
@@ -3128,9 +3639,10 @@ async fn listen(mut rx: mpsc::UnboundedReceiver<Signal>, hub: Hub, config: net::
 //! Accepting browser sessions on a server, with wtransport.
 
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::time::Duration;
 
+use objectspell::ListenerHandle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use wtransport::endpoint::endpoint_side::Server;
@@ -3139,55 +3651,66 @@ use wtransport::{Endpoint, Identity, ServerConfig, VarInt};
 
 use crate::Portal;
 use crate::hub::Hub;
+use crate::portal::Running;
 use crate::session::{self, Ending};
 use crate::wire::FrameDecoder;
 
-pub(crate) struct Config {
-    endpoint: Endpoint<Server>,
-    digest: [u8; 32],
-}
-
 impl Portal {
-    /// A server Portal bound to `addr`, such as `"127.0.0.1:4433"`. Sessions are accepted once
-    /// the topology is connected.
+    /// Accept browser sessions on `addr`, such as `"127.0.0.1:4433"`. Call it from a receiver
+    /// written on the Portal; it returns at once.
     ///
-    /// It makes its own self-signed certificate. Browsers pin it by the SHA-256 that
-    /// [`Portal::cert_digest`] returns, which the page has to fetch from the server.
-    ///
-    /// Must be called inside a Tokio runtime.
-    pub fn new(addr: impl ToSocketAddrs) -> io::Result<Portal> {
-        let address = addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no address to bind"))?;
-        let identity =
-            Identity::self_signed(["localhost", "127.0.0.1", "::1"]).map_err(io::Error::other)?;
-        let digest = *identity.certificate_chain().as_slice()[0].hash().as_ref();
-
-        let server = ServerConfig::builder()
-            .with_bind_address(address)
-            .with_identity(identity)
-            .keep_alive_interval(Some(Duration::from_secs(3)))
-            .build();
-        let endpoint = Endpoint::server(server)?;
-
-        Ok(Portal { net: Config { endpoint, digest } })
-    }
-
-    /// The SHA-256 of this Portal's certificate, for a browser's `serverCertificateHashes`.
-    pub fn cert_digest(&self) -> [u8; 32] {
-        self.net.digest
-    }
-
-    /// The address actually bound.
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.net.endpoint.local_addr()
+    /// The Portal makes its own self-signed certificate. Once bound it emits
+    /// `listening(addr, cert_digest)`: the address actually bound, and the SHA-256 that browsers
+    /// pin, which the page has to fetch from the server. A failure to bind is `closed(reason)`.
+    /// A browser that goes silent, such as a killed tab, is closed after 10 s. A second call is
+    /// ignored.
+    pub fn listen(&mut self, addr: String) {
+        if self.running.is_some() {
+            tracing::warn!("listen({addr}) ignored: this Portal has already started");
+            return;
+        }
+        let (stop, stopped) = oneshot::channel();
+        let network = ListenerHandle::spawn(run(addr, self.hub.clone(), stopped));
+        self.running = Some(Running { stop, network });
     }
 }
 
-/// Accept sessions until told to stop; then let every session send what is queued, and close.
-pub(crate) async fn run(config: Config, hub: Hub, mut stop: oneshot::Receiver<()>) {
-    let endpoint = config.endpoint;
+fn bind(addr: &str) -> io::Result<(Endpoint<Server>, [u8; 32])> {
+    let address = addr
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no address to bind"))?;
+    let identity =
+        Identity::self_signed(["localhost", "127.0.0.1", "::1"]).map_err(io::Error::other)?;
+    let digest = *identity.certificate_chain().as_slice()[0].hash().as_ref();
+
+    // Keep-alives hold an idle session open; a peer that stops answering them is closed after
+    // the idle timeout. The timeout's error type is a bare struct, hence the explicit message.
+    let server = ServerConfig::builder()
+        .with_bind_address(address)
+        .with_identity(identity)
+        .keep_alive_interval(Some(Duration::from_secs(3)))
+        .max_idle_timeout(Some(Duration::from_secs(10)))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid idle timeout"))?
+        .build();
+    Ok((Endpoint::server(server)?, digest))
+}
+
+/// Bind, then accept sessions until told to stop; then let every session send what is queued,
+/// and close.
+async fn run(addr: String, hub: Hub, mut stop: oneshot::Receiver<()>) {
+    let (endpoint, digest) = match bind(&addr) {
+        Ok(bound) => bound,
+        Err(error) => {
+            let reason = format!("cannot listen on {addr}: {error}");
+            tracing::error!("{reason}");
+            return hub.fail(&reason);
+        }
+    };
+    let bound = endpoint.local_addr().map_or(addr, |bound| bound.to_string());
+    tracing::info!("listening on {bound}");
+    hub.listening(bound, digest.to_vec());
+
     let mut sessions = JoinSet::new();
 
     loop {
@@ -3222,7 +3745,7 @@ async fn serve(incoming: IncomingSession, hub: Hub) -> Result<(), String> {
     let reader = tokio::spawn(async move {
         let mut decoder = FrameDecoder::default();
         let mut buffer = vec![0; 16 * 1024];
-        let reason = loop {
+        let ending = loop {
             match recv.read(&mut buffer).await {
                 Ok(Some(len)) => match decoder.push(&buffer[..len]) {
                     Ok(payloads) => {
@@ -3232,13 +3755,13 @@ async fn serve(incoming: IncomingSession, hub: Hub) -> Result<(), String> {
                             }
                         }
                     }
-                    Err(error) => break error,
+                    Err(error) => break Ending::Refused(error),
                 },
-                Ok(None) => break "the peer finished its stream".to_string(),
-                Err(error) => break error.to_string(),
+                Ok(None) => break Ending::Peer("the peer finished its stream".to_string()),
+                Err(error) => break Ending::Peer(error.to_string()),
             }
         };
-        let _ = inbound_tx.send(Err(reason));
+        let _ = inbound_tx.send(Err(ending));
     });
 
     let (outbound, mut frames) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -3284,7 +3807,8 @@ async fn flushed(writer: JoinHandle<()>) {
 cargo test -p portalcraft
 cargo clippy -p portalcraft --all-targets -- -D warnings
 ```
-Expected: all pass, including `wiring` (1), `native_session` (3) and `shutdown` (1); clippy is clean.
+Expected: all pass, including `wiring` (1), `portal_wiring` (1), `native_session` (4) and
+`shutdown` (1); clippy is clean.
 
 - [ ] **Step 10: Commit**
 
@@ -3302,14 +3826,14 @@ git commit -m "Add the Portal and the server transport"
 - Modify: `portalcraft/src/lib.rs`, `portalcraft/Cargo.toml`
 
 **Interfaces:**
-- Consumes: `Hub`, `session::{run, Ending}`, `wire::FrameDecoder`.
-- Produces: on wasm32, `Portal::new(url: impl Into<String>, cert_digest: Vec<u8>) -> Portal`, plus
-  `crate::browser::{Config, run(config, hub, stop)}`.
+- Consumes: `Hub`, `portal::Running`, `session::{run, Ending}`, `wire::FrameDecoder`.
+- Produces: on wasm32, `Portal::dial(&mut self, url: String, cert_digest: Vec<u8>)`.
 
-- [ ] **Step 1: Confirm the wasm build is broken now**
+- [ ] **Step 1: Confirm a browser Portal cannot start yet**
 
 Run: `cargo build -p portalcraft --target wasm32-unknown-unknown`
-Expected: error, `could not find browser in the crate root`. This task fixes it.
+Expected: it builds, with a warning that `Running` is never constructed: on wasm32 nothing can
+start the network yet. This task adds `dial`, which does.
 
 - [ ] **Step 2: Dependencies and the module**
 
@@ -3348,6 +3872,7 @@ mod browser;
 //! Dialling a server from a browser, with the browser's own WebTransport.
 
 use js_sys::Uint8Array;
+use objectspell::ListenerHandle;
 use tokio::sync::{mpsc, oneshot};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -3358,25 +3883,29 @@ use web_sys::{
 
 use crate::Portal;
 use crate::hub::Hub;
+use crate::portal::Running;
 use crate::session::{self, Ending};
 use crate::wire::FrameDecoder;
 
-pub(crate) struct Config {
-    url: String,
-    cert_digest: Vec<u8>,
-}
-
 impl Portal {
-    /// A browser Portal that dials `url` (`https://host:port`) once the topology is connected,
-    /// trusting only the server certificate whose SHA-256 is `cert_digest`.
-    pub fn new(url: impl Into<String>, cert_digest: Vec<u8>) -> Portal {
-        Portal { net: Config { url: url.into(), cert_digest } }
+    /// Dial `url` (`https://host:port`), trusting only the server certificate whose SHA-256 is
+    /// `cert_digest`. Call it from a receiver written on the Portal; it returns at once.
+    ///
+    /// A failure to connect is `closed(reason)`. A second call is ignored.
+    pub fn dial(&mut self, url: String, cert_digest: Vec<u8>) {
+        if self.running.is_some() {
+            tracing::warn!("dial({url}) ignored: this Portal has already started");
+            return;
+        }
+        let (stop, stopped) = oneshot::channel();
+        let network = ListenerHandle::spawn(run(url, cert_digest, self.hub.clone(), stopped));
+        self.running = Some(Running { stop, network });
     }
 }
 
 /// One session; a lost session is not redialled (`Portal.closed` reports it). On `stop`, what is
 /// queued is sent before the session closes.
-pub(crate) async fn run(config: Config, hub: Hub, stop: oneshot::Receiver<()>) {
+async fn run(url: String, cert_digest: Vec<u8>, hub: Hub, stop: oneshot::Receiver<()>) {
     {
         let hub = hub.clone();
         spawn_local(async move {
@@ -3385,9 +3914,9 @@ pub(crate) async fn run(config: Config, hub: Hub, stop: oneshot::Receiver<()>) {
         });
     }
 
-    let transport = match connect(&config.url, &config.cert_digest).await {
+    let transport = match connect(&url, &cert_digest).await {
         Ok(transport) => transport,
-        Err(reason) => return hub.fail(&format!("cannot reach {}: {reason}", config.url)),
+        Err(reason) => return hub.fail(&format!("cannot reach {url}: {reason}")),
     };
     let stream = match transport.create_bidirectional_stream().await {
         Ok(stream) => stream,
@@ -3418,12 +3947,12 @@ pub(crate) async fn run(config: Config, hub: Hub, stop: oneshot::Receiver<()>) {
             }
         })
         .await;
-        let reason = match (broken, result) {
-            (Some(reason), _) => reason,
-            (None, Ok(())) => "the server finished the stream".to_string(),
-            (None, Err(_)) => closed_reason(&watched).await,
+        let ending = match (broken, result) {
+            (Some(reason), _) => Ending::Refused(reason),
+            (None, Ok(())) => Ending::Peer("the server finished the stream".to_string()),
+            (None, Err(_)) => Ending::Peer(closed_reason(&watched).await),
         };
-        let _ = inbound_tx.send(Err(reason));
+        let _ = inbound_tx.send(Err(ending));
     });
 
     let (outbound, mut frames) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -3530,63 +4059,55 @@ git commit -m "Add the browser transport"
 
 ---
 
-### Task 10: The server/browser sketch — the first run in Chrome
+### Task 10: The server/browser sketch (`examples/simple`) — the first run in Chrome
 
 **Files:**
-- Create: `examples/server/{Cargo.toml,src/main.rs,src/app.rs,src/monitor.rs,src/connector.rs,src/view.rs}`
-- Create: `examples/browser/{Cargo.toml,index.html,src/main.rs,src/view.rs,src/dashboard.rs,src/connector.rs,src/app.rs,src/page.rs}`
+- Create: `examples/simple/server/{Cargo.toml,src/main.rs,src/app.rs,src/monitor.rs,src/connector.rs,src/view.rs,src/web.rs,src/portal.rs}`
+- Create: `examples/simple/browser/{Cargo.toml,index.html,src/main.rs,src/view.rs,src/dashboard.rs,src/connector.rs,src/app.rs,src/page.rs,src/web.rs,src/portal.rs}`
 - Modify: root `Cargo.toml`
 
 **Interfaces:**
-- Consumes the native and browser forms of `Portal::new`, `Portal::cert_digest`,
-  `#[portalcraft::emitter]`, and the `Portal` channel (`opened()`, `closed(reason: String)`).
+- Consumes `Portal::new`, `Portal::listen`, `Portal::dial`, `#[portalcraft::emitter]`, and the
+  `Portal` channel: `listening(addr: String, cert_digest: Vec<u8>)` on the server, `opened()`,
+  `closed(reason: String)`.
 
-- [ ] **Step 1: The server** — `examples/server/Cargo.toml`
+- [ ] **Step 1: The server** — `examples/simple/server/Cargo.toml`
 
 ```toml
 [package]
-name = "server"
+name = "simple-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-objectspell = { path = "../../../objectspell-rs/objectspell" }
-portalcraft = { path = "../../portalcraft" }
+objectspell = { path = "../../../../objectspell-rs/objectspell" }
+portalcraft = { path = "../../../portalcraft" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 axum = "0.8.9"
 tower-http = { version = "0.7.1", features = ["fs"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ```
 
-`examples/server/src/main.rs`:
+`examples/simple/server/src/main.rs`:
 ```rust
 //! The server subsystem.
 //!
 //! - `App` speaks once a browser joins, and completes when the browser's `View` has updated
 //! - `Monitor` shows what `App` does; the program ends once `App` completes
-//! - the browser's build and the certificate digest are served on http://127.0.0.1:4434
+//! - `Web` tells the Portal where to listen, then serves the browser's build and the
+//!   certificate digest on http://127.0.0.1:4434
 
 pub mod app;
 pub mod connector;
 pub mod monitor;
+pub mod portal;
 pub mod view; // front-end contract
+pub mod web;
 
-use axum::Router;
-use axum::http::header::CONTENT_TYPE;
-use axum::routing::get;
 use objectspell::Connector;
 use portalcraft::Portal;
-use tower_http::services::ServeDir;
-
-use app::App;
-use monitor::Monitor;
-
-const PORTAL_ADDR: &str = "127.0.0.1:4433";
-const HTTP_ADDR: &str = "127.0.0.1:4434";
-/// `trunk build` output of the sibling `browser` crate.
-const PAGE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../browser/dist");
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -3594,17 +4115,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
         .init();
 
-    let connector = Connector::new();
-    let app = App::new();
-    let monitor = Monitor::new();
-    let portal = Portal::new(PORTAL_ADDR)?;
+    let app = app::App::new();
+    let monitor = monitor::Monitor::new();
+    let web = web::Web::new();
+    let portal = Portal::new();
 
-    tokio::spawn(serve_page(format!("{:?}", portal.cert_digest().to_vec())));
-    println!("server: open http://{HTTP_ADDR}/");
-
-    connector.connect((app, monitor, portal)).await?; // no need for View: it lives in the browser
+    Connector::new().connect((app, monitor, web, portal)).await?; // View lives in the browser
 
     Ok(())
+}
+```
+
+`examples/simple/server/src/web.rs`:
+```rust
+//! web -- tells the Portal where to listen, then serves the page and the digest it pins
+
+use axum::Router;
+use axum::http::header::CONTENT_TYPE;
+use axum::routing::get;
+use tower_http::services::ServeDir;
+
+const PORTAL_ADDR: &str = "127.0.0.1:4433";
+const HTTP_ADDR: &str = "127.0.0.1:4434";
+/// `trunk build` output of the browser subsystem next to this one.
+const PAGE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../browser/dist");
+
+#[objectspell::emitter]
+pub trait Web {
+    async fn configured(addr: String);
+}
+
+#[objectspell::state]
+pub struct Web {}
+
+impl Web {
+    pub fn new() -> Self {
+        Self {
+            ..Default::default()
+        }
+    }
+}
+
+#[objectspell::receiver]
+impl Connector for Web {
+    async fn connected(&self) {
+        self.configured(PORTAL_ADDR.to_string()).await;
+    }
+
+    async fn disconnected(&self) {}
+}
+
+// The certificate exists once the Portal is bound, so the page is served from then on.
+#[objectspell::receiver]
+impl Portal for Web {
+    async fn listening(&self, _addr: String, cert_digest: Vec<u8>) {
+        tokio::spawn(serve_page(format!("{cert_digest:?}")));
+        println!("server: open http://{HTTP_ADDR}/");
+    }
+
+    async fn opened(&self) {}
+
+    async fn closed(&self, _reason: String) {}
 }
 
 /// The page and, from the same origin, the digest it pins (a JSON array of bytes).
@@ -3620,7 +4191,21 @@ async fn serve_page(digest: String) {
 }
 ```
 
-`examples/server/src/app.rs`:
+`examples/simple/server/src/portal.rs`:
+```rust
+//! portal -- the Portal listens where `Web` says
+
+use portalcraft::Portal;
+
+#[objectspell::receiver]
+impl Web for Portal {
+    async fn configured(&mut self, addr: String) {
+        self.listen(addr);
+    }
+}
+```
+
+`examples/simple/server/src/app.rs`:
 ```rust
 #[objectspell::emitter]
 pub trait App {
@@ -3646,6 +4231,8 @@ impl App {
 // Acts once a browser is there to hear it: signals no peer imports are dropped.
 #[objectspell::receiver]
 impl Portal for App {
+    async fn listening(&self, _addr: String, _cert_digest: Vec<u8>) {}
+
     async fn opened(&self) {
         self.action().await;
     }
@@ -3662,7 +4249,7 @@ impl View for App {
 }
 ```
 
-`examples/server/src/monitor.rs`:
+`examples/simple/server/src/monitor.rs`:
 ```rust
 #[objectspell::emitter]
 pub trait Monitor {}
@@ -3694,7 +4281,7 @@ impl App for Monitor {
 }
 ```
 
-`examples/server/src/connector.rs`:
+`examples/simple/server/src/connector.rs`:
 ```rust
 use objectspell::Connector;
 
@@ -3708,7 +4295,7 @@ impl App for Connector {
 }
 ```
 
-`examples/server/src/view.rs`:
+`examples/simple/server/src/view.rs`:
 ```rust
 // front-end contract
 
@@ -3718,19 +4305,19 @@ pub trait View {
 }
 ```
 
-- [ ] **Step 2: The browser** — `examples/browser/Cargo.toml`
+- [ ] **Step 2: The browser** — `examples/simple/browser/Cargo.toml`
 
 ```toml
 [package]
-name = "browser"
+name = "simple-browser"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-objectspell = { path = "../../../objectspell-rs/objectspell" }
-portalcraft = { path = "../../portalcraft" }
+objectspell = { path = "../../../../objectspell-rs/objectspell" }
+portalcraft = { path = "../../../portalcraft" }
 tokio = { version = "1", features = ["sync"] }
 yew = { version = "0.22.0", features = ["csr"] }
 wasm-bindgen-futures = "0.4.79"
@@ -3738,7 +4325,7 @@ gloo-net = { version = "0.7.0", default-features = false, features = ["http", "j
 web-sys = { version = "0.3.106", features = ["console", "Location", "Window"] }
 ```
 
-`examples/browser/index.html`:
+`examples/simple/browser/index.html`:
 ```html
 <!DOCTYPE html>
 <html>
@@ -3751,62 +4338,82 @@ web-sys = { version = "0.3.106", features = ["console", "Location", "Window"] }
 </html>
 ```
 
-`examples/browser/src/main.rs`:
+`examples/simple/browser/src/main.rs`:
 ```rust
 //! The browser subsystem.
 //!
 //! - `View` renders the page, and updates once the server's `App` says something
 //! - `Dashboard` shows the update and closes; the topology then disconnects
+//! - `Web` finds the server: this page's host, and the digest served next to the page
 
 pub mod app; // back-end contract
 pub mod connector;
 pub mod dashboard;
 pub mod page;
+pub mod portal;
 pub mod view;
+pub mod web;
 
 use objectspell::Connector;
 use portalcraft::Portal;
 use wasm_bindgen_futures::spawn_local;
 
-use dashboard::Dashboard;
-use view::View;
+fn main() {
+    // No Tokio runtime in a browser: the topology runs on the page's event loop.
+    spawn_local(async {
+        let view = view::View::new();
+        let dashboard = dashboard::Dashboard::new();
+        let web = web::Web::new();
+        let portal = Portal::new();
+
+        // no need for App: it lives on the server
+        match Connector::new().connect((view, dashboard, web, portal)).await {
+            Ok(()) => web_sys::console::log_1(&"browser: disconnected".into()),
+            Err(error) => web_sys::console::error_1(&error.to_string().into()),
+        }
+    });
+}
+```
+
+`examples/simple/browser/src/web.rs`:
+```rust
+//! web -- finds the server: this page's host, and the digest served next to the page
+
+use tokio::sync::oneshot;
+use wasm_bindgen_futures::spawn_local;
 
 /// Served by the server on this page's own origin.
 const DIGEST_URL: &str = "/cert-digest";
 const PORTAL_PORT: u16 = 4433;
 
-fn main() {
-    // No Tokio runtime in a browser: the topology runs on the page's event loop.
-    spawn_local(async {
-        if let Err(error) = run().await {
-            web_sys::console::error_1(&error.into());
-        }
-    });
+#[objectspell::emitter]
+pub trait Web {
+    async fn configured(url: String, cert_digest: Vec<u8>);
 }
 
-async fn run() -> Result<(), String> {
-    let digest = gloo_net::http::Request::get(DIGEST_URL)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?
-        .json::<Vec<u8>>()
-        .await
-        .map_err(|error| error.to_string())?;
+#[objectspell::state]
+pub struct Web {}
 
-    let (ui, ui_events) = tokio::sync::mpsc::unbounded_channel();
-    let connector = Connector::new();
-    let view = View::new(ui_events);
-    let dashboard = Dashboard::new(ui);
-    let portal = Portal::new(server_url(), digest);
+impl Web {
+    pub fn new() -> Self {
+        Self {
+            ..Default::default()
+        }
+    }
+}
 
-    // no need for App: it lives on the server
-    connector
-        .connect((view, dashboard, portal))
-        .await
-        .map_err(|error| error.to_string())?;
+#[objectspell::receiver]
+impl Connector for Web {
+    async fn connected(&self) {
+        match fetch_cert_digest().await {
+            Ok(cert_digest) => self.configured(server_url(), cert_digest).await,
+            Err(error) => {
+                web_sys::console::error_1(&format!("cannot fetch {DIGEST_URL}: {error}").into());
+            }
+        }
+    }
 
-    web_sys::console::log_1(&"browser: disconnected".into());
-    Ok(())
+    async fn disconnected(&self) {}
 }
 
 /// The Portal on the host this page came from.
@@ -3816,28 +4423,63 @@ fn server_url() -> String {
         .unwrap_or_else(|| "127.0.0.1".to_string());
     format!("https://{host}:{PORTAL_PORT}")
 }
+
+/// The digest, as a `Send` future. Handlers must be `Send` and a browser fetch is not, so the
+/// fetch runs on the page's event loop and its result comes back on a channel.
+async fn fetch_cert_digest() -> Result<Vec<u8>, String> {
+    let (done, result) = oneshot::channel();
+    spawn_local(async move {
+        let _ = done.send(fetch().await);
+    });
+    result.await.map_err(|_| "the fetch was dropped".to_string())?
+}
+
+async fn fetch() -> Result<Vec<u8>, String> {
+    gloo_net::http::Request::get(DIGEST_URL)
+        .send()
+        .await
+        .map_err(|error| error.to_string())?
+        .json::<Vec<u8>>()
+        .await
+        .map_err(|error| error.to_string())
+}
 ```
 
-`examples/browser/src/view.rs`:
+`examples/simple/browser/src/portal.rs`:
 ```rust
-use tokio::sync::mpsc::UnboundedReceiver;
+//! portal -- the Portal dials where `Web` says
+
+use portalcraft::Portal;
+
+#[objectspell::receiver]
+impl Web for Portal {
+    async fn configured(&mut self, url: String, cert_digest: Vec<u8>) {
+        self.dial(url, cert_digest);
+    }
+}
+```
+
+`examples/simple/browser/src/view.rs`:
+```rust
+use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::page::{self, UiEvent};
 
 #[objectspell::emitter]
 pub trait View {
     async fn updated();
+    /// Stays local: a sender is not `Serialize`.
+    async fn ui_ready(ui: UnboundedSender<UiEvent>);
 }
 
 #[objectspell::state]
-pub struct View {
-    /// Handed to the page when it is rendered.
-    pub ui_events: Option<UnboundedReceiver<UiEvent>>,
-}
+pub struct View {}
 
 impl View {
-    pub fn new(ui_events: UnboundedReceiver<UiEvent>) -> Self {
-        Self::init(Some(ui_events))
+    pub fn new() -> Self {
+        Self {
+            ..Default::default()
+        }
     }
 
     pub async fn update(&self) {
@@ -3847,11 +4489,11 @@ impl View {
 
 #[objectspell::receiver]
 impl Connector for View {
-    async fn connected(&mut self) {
+    async fn connected(&self) {
         // Prepare the Yew stuff here: the page listens for what the dashboard reports.
-        if let Some(ui_events) = self.ui_events.take() {
-            page::render(ui_events);
-        }
+        let (ui, ui_events) = mpsc::unbounded_channel();
+        page::render(ui_events);
+        self.ui_ready(ui).await;
     }
 
     async fn disconnected(&self) {}
@@ -3868,7 +4510,7 @@ impl App for View {
 }
 ```
 
-`examples/browser/src/dashboard.rs`:
+`examples/simple/browser/src/dashboard.rs`:
 ```rust
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -3886,8 +4528,10 @@ pub struct Dashboard {
 }
 
 impl Dashboard {
-    pub fn new(ui: UnboundedSender<UiEvent>) -> Self {
-        Self::init(Some(ui))
+    pub fn new() -> Self {
+        Self {
+            ..Default::default()
+        }
     }
 }
 
@@ -3901,10 +4545,14 @@ impl View for Dashboard {
         // ...and then:
         self.closed().await;
     }
+
+    async fn ui_ready(&mut self, ui: UnboundedSender<UiEvent>) {
+        self.ui = Some(ui);
+    }
 }
 ```
 
-`examples/browser/src/connector.rs`:
+`examples/simple/browser/src/connector.rs`:
 ```rust
 use objectspell::Connector;
 
@@ -3916,7 +4564,7 @@ impl Dashboard for Connector {
 }
 ```
 
-`examples/browser/src/app.rs`:
+`examples/simple/browser/src/app.rs`:
 ```rust
 // back-end contract
 
@@ -3927,7 +4575,7 @@ pub trait App {
 }
 ```
 
-`examples/browser/src/page.rs`:
+`examples/simple/browser/src/page.rs`:
 ```rust
 //! The Yew page: one line of status.
 
@@ -4005,21 +4653,21 @@ impl Component for Page {
 }
 ```
 
-Root `Cargo.toml`: add `"examples/server"` and `"examples/browser"` to `members`, and
-`"examples/server"` to `default-members` (`browser` only builds for wasm32).
+Root `Cargo.toml`: add `"examples/simple/server"` and `"examples/simple/browser"` to `members`, and
+`"examples/simple/server"` to `default-members` (`simple-browser` only builds for wasm32).
 
 - [ ] **Step 3: Build both sides**
 
 ```bash
-cargo clippy -p server -- -D warnings
-cargo clippy -p browser --target wasm32-unknown-unknown -- -D warnings
-cd examples/browser && trunk build && cd ../..
+cargo clippy -p simple-server -- -D warnings
+cargo clippy -p simple-browser --target wasm32-unknown-unknown -- -D warnings
+cd examples/simple/browser && trunk build && cd ../../..
 ```
-Expected: all succeed, and `examples/browser/dist/index.html` exists.
+Expected: all succeed, and `examples/simple/browser/dist/index.html` exists.
 
 - [ ] **Step 4: Run it end to end in Chrome**
 
-Start the server in the background: `cargo run -p server`
+Start the server in the background: `cargo run -p simple-server`
 Expected stdout: `server: open http://127.0.0.1:4434/`.
 
 Open `http://127.0.0.1:4434/` in Chrome: in Claude in Chrome, open a new tab, navigate there,
@@ -4030,10 +4678,10 @@ then read the page and the console messages. Expected:
 - **Server stdout** shows `[Monitor] App said "OK"`, then `[Monitor] App completed`, and the
   process exits on its own.
 
-**If the console instead shows a wiring error** (`View declares a receiver named 'App', but no
-connected component emits on that channel`), `inventory`'s constructors did not run in the wasm
-module. Fix it by calling them first thing in `main` (`examples/browser/src/main.rs`), as
-`inventory`'s documentation prescribes:
+**`__wasm_call_ctors`.** Task 1 Step 7b settled whether the module's constructors run on their
+own. Outcome: _(recorded by Task 1 Step 7b)_. If they do not, this `main`
+(`examples/simple/browser/src/main.rs`) makes the call first, as `inventory`'s documentation
+prescribes, and the README's limitations say so (Task 12):
 ```rust
 #[cfg(target_family = "wasm")]
 unsafe extern "C" {
@@ -4046,22 +4694,24 @@ fn main() {
     // …
 }
 ```
-Then record this in the README's limitations (Task 12).
+Without the call, nothing registered through `inventory` exists in the module: no receivers, no
+contracts and no encoders. The page then never renders and the console stays empty; no wiring
+error appears.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add Cargo.toml Cargo.lock examples/server examples/browser
+git add Cargo.toml Cargo.lock examples/simple/server examples/simple/browser
 git commit -m "Add the server and browser subsystems from the sketch"
 ```
 
 ---
 
-### Task 11: The chat demo
+### Task 11: The chat demo (`examples/chat`)
 
 **Files:**
-- Create: `examples/chat-server/{Cargo.toml,src/main.rs,src/post.rs,src/room.rs,src/composer.rs}`
-- Create: `examples/chat-browser/{Cargo.toml,index.html,src/main.rs,src/post.rs,src/room.rs,src/composer.rs,src/chat_view.rs,src/app.rs}`
+- Create: `examples/chat/server/{Cargo.toml,src/main.rs,src/post.rs,src/room.rs,src/composer.rs,src/web.rs,src/portal.rs}`
+- Create: `examples/chat/browser/{Cargo.toml,index.html,src/main.rs,src/post.rs,src/room.rs,src/composer.rs,src/chat_view.rs,src/app.rs,src/web.rs,src/portal.rs}`
 - Modify: root `Cargo.toml`
 
 **Interfaces:**
@@ -4070,9 +4720,10 @@ git commit -m "Add the server and browser subsystems from the sketch"
   - `Post { author: String, text: String, at_ms: u64 }`, which is
     `Clone + Debug + PartialEq + Serialize + Deserialize`;
   - `Room`: `message_posted(post: Post)` and `history_replayed(posts: Vec<Post>)`;
-  - `Composer`: `message_sent(author: String, text: String)`.
+  - `Composer`: `message_sent(author: String, text: String)`. The browser's `Composer` also has
+    `ready(drafts)`, which stays local, so the server's contract does not declare it.
 
-- [ ] **Step 1: chat-server** — `examples/chat-server/Cargo.toml`
+- [ ] **Step 1: chat-server** — `examples/chat/server/Cargo.toml`
 
 ```toml
 [package]
@@ -4083,8 +4734,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-objectspell = { path = "../../../objectspell-rs/objectspell" }
-portalcraft = { path = "../../portalcraft" }
+objectspell = { path = "../../../../objectspell-rs/objectspell" }
+portalcraft = { path = "../../../portalcraft" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 axum = "0.8.9"
@@ -4092,7 +4743,7 @@ tower-http = { version = "0.7.1", features = ["fs"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ```
 
-`examples/chat-server/src/post.rs` (and the same file as `examples/chat-browser/src/post.rs`):
+`examples/chat/server/src/post.rs` (and the same file as `examples/chat/browser/src/post.rs`):
 ```rust
 //! post -- one message in the room
 
@@ -4107,7 +4758,7 @@ pub struct Post {
 }
 ```
 
-`examples/chat-server/src/room.rs`:
+`examples/chat/server/src/room.rs`:
 ```rust
 //! room -- holds the conversation; its signals reach every browser
 
@@ -4115,9 +4766,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::post::Post;
 
-/// Kept small enough that a full replay fits one 64 KiB frame.
-const HISTORY: usize = 50;
+/// Kept small enough that a full replay fits one 64 KiB frame: 25 posts of at most 540
+/// characters (500 of text, 40 of name), at up to 4 bytes each, come to 54,000 bytes.
+const HISTORY: usize = 25;
 const TEXT_CHARS: usize = 500;
+const AUTHOR_CHARS: usize = 40;
 
 #[objectspell::emitter]
 pub trait Room {
@@ -4147,7 +4800,7 @@ impl Composer for Room {
         }
         let author = match author.trim() {
             "" => "anonymous".to_string(),
-            name => name.chars().take(40).collect(),
+            name => name.chars().take(AUTHOR_CHARS).collect(),
         };
 
         let post = Post { author, text, at_ms: now_ms() };
@@ -4161,6 +4814,8 @@ impl Composer for Room {
 
 #[objectspell::receiver]
 impl Portal for Room {
+    async fn listening(&self, _addr: String, _cert_digest: Vec<u8>) {}
+
     /// A new tab gets the conversation so far. Every tab receives it and replaces its list,
     /// so the tabs already open are unaffected.
     async fn opened(&self) {
@@ -4178,7 +4833,7 @@ fn now_ms() -> u64 {
 }
 ```
 
-`examples/chat-server/src/composer.rs`:
+`examples/chat/server/src/composer.rs`:
 ```rust
 //! composer -- contract: one lives in each browser
 
@@ -4188,28 +4843,22 @@ pub trait Composer {
 }
 ```
 
-`examples/chat-server/src/main.rs`:
+`examples/chat/server/src/main.rs`:
 ```rust
 //! chat-server -- the room.
 //!
 //! - `Room` lives here; one `Composer` lives in each browser (`chat-browser`)
-//! - chat-browser's build and the certificate digest are served on http://127.0.0.1:4434
+//! - `Web` tells the Portal where to listen, then serves chat-browser's build and the
+//!   certificate digest on http://127.0.0.1:4434
 
 mod composer;
+mod portal;
 mod post;
 mod room;
+mod web;
 
-use axum::Router;
-use axum::http::header::CONTENT_TYPE;
-use axum::routing::get;
 use objectspell::Connector;
 use portalcraft::Portal;
-use tower_http::services::ServeDir;
-
-const PORTAL_ADDR: &str = "127.0.0.1:4433";
-const HTTP_ADDR: &str = "127.0.0.1:4434";
-/// `trunk build` output of the sibling `chat-browser` crate.
-const PAGE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../chat-browser/dist");
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -4217,28 +4866,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
         .init();
 
-    let portal = Portal::new(PORTAL_ADDR)?;
-    tokio::spawn(serve_page(format!("{:?}", portal.cert_digest().to_vec())));
-    println!("chat-server: open http://{HTTP_ADDR}/ in two tabs");
+    let room = room::Room::new();
+    let web = web::Web::new();
+    let portal = Portal::new();
 
-    Connector::new().connect((room::Room::new(), portal)).await?;
+    Connector::new().connect((room, web, portal)).await?;
     Ok(())
-}
-
-/// The page and, from the same origin, the digest it pins (a JSON array of bytes).
-async fn serve_page(digest: String) {
-    let router = Router::new()
-        .route(
-            "/cert-digest",
-            get(move || async move { ([(CONTENT_TYPE, "application/json")], digest) }),
-        )
-        .fallback_service(ServeDir::new(PAGE_DIR));
-    let listener = tokio::net::TcpListener::bind(HTTP_ADDR).await.expect("bind 127.0.0.1:4434");
-    axum::serve(listener, router).await.expect("serve the page");
 }
 ```
 
-- [ ] **Step 2: chat-browser** — `examples/chat-browser/Cargo.toml`
+`examples/chat/server/src/web.rs`: the same as `examples/simple/server/src/web.rs`, whose
+`PAGE_DIR` already names the sibling `browser` dir, except for the line printed on `listening`:
+`chat-server: open http://{HTTP_ADDR}/ in two tabs`.
+
+`examples/chat/server/src/portal.rs`: the same as `examples/simple/server/src/portal.rs`.
+
+- [ ] **Step 2: chat-browser** — `examples/chat/browser/Cargo.toml`
 
 ```toml
 [package]
@@ -4249,18 +4892,18 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-objectspell = { path = "../../../objectspell-rs/objectspell" }
-portalcraft = { path = "../../portalcraft" }
+objectspell = { path = "../../../../objectspell-rs/objectspell" }
+portalcraft = { path = "../../../portalcraft" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["sync"] }
 yew = { version = "0.22.0", features = ["csr"] }
 wasm-bindgen-futures = "0.4.79"
 js-sys = "0.3.106"
 gloo-net = { version = "0.7.0", default-features = false, features = ["http", "json"] }
-web-sys = { version = "0.3.106", features = ["HtmlInputElement", "InputEvent", "KeyboardEvent", "Location", "Window"] }
+web-sys = { version = "0.3.106", features = ["console", "HtmlInputElement", "InputEvent", "KeyboardEvent", "Location", "Window"] }
 ```
 
-`examples/chat-browser/index.html`:
+`examples/chat/browser/index.html`:
 ```html
 <!DOCTYPE html>
 <html>
@@ -4278,7 +4921,7 @@ web-sys = { version = "0.3.106", features = ["HtmlInputElement", "InputEvent", "
 </html>
 ```
 
-`examples/chat-browser/src/room.rs`:
+`examples/chat/browser/src/room.rs`:
 ```rust
 //! room -- contract: lives in chat-server
 
@@ -4291,11 +4934,11 @@ pub trait Room {
 }
 ```
 
-`examples/chat-browser/src/composer.rs`:
+`examples/chat/browser/src/composer.rs`:
 ```rust
 //! composer -- lives here; turns what is typed into signals for the room
 
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{self, UnboundedSender};
 
 /// One message as typed, before the room has it.
 pub struct Draft {
@@ -4306,20 +4949,28 @@ pub struct Draft {
 #[objectspell::emitter]
 pub trait Composer {
     async fn message_sent(author: String, text: String);
+    /// Stays local: hands the page a way to send drafts here.
+    async fn ready(drafts: UnboundedSender<Draft>);
 }
 
 #[objectspell::state]
-pub struct Composer {
-    pub drafts: Option<UnboundedReceiver<Draft>>,
+pub struct Composer {}
+
+impl Composer {
+    pub fn new() -> Self {
+        Self {
+            ..Default::default()
+        }
+    }
 }
 
 #[objectspell::receiver]
 impl Connector for Composer {
-    /// A source component: runs for the life of the page, fed by the UI.
-    async fn connected(&mut self) {
-        let Some(mut drafts) = self.drafts.take() else {
-            return;
-        };
+    /// A source component: runs for the life of the page, fed by the UI. It keeps the
+    /// receiving end, which is not `Clone` and so cannot travel in a signal.
+    async fn connected(&self) {
+        let (drafts_tx, mut drafts) = mpsc::unbounded_channel();
+        self.ready(drafts_tx).await;
         while let Some(draft) = drafts.recv().await {
             self.message_sent(draft.author, draft.text).await;
         }
@@ -4329,12 +4980,14 @@ impl Connector for Composer {
 }
 ```
 
-`examples/chat-browser/src/chat_view.rs`:
+`examples/chat/browser/src/chat_view.rs`:
 ```rust
-//! chat_view -- lives here; tells the page what the room and the portal report
+//! chat_view -- lives here; renders the page, and tells it what the room and the portal report
 
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{self, UnboundedSender};
 
+use crate::app;
+use crate::composer::Draft;
 use crate::post::Post;
 
 pub enum UiEvent {
@@ -4350,11 +5003,29 @@ pub struct ChatView {
 }
 
 impl ChatView {
+    pub fn new() -> Self {
+        Self {
+            ..Default::default()
+        }
+    }
+
     fn tell(&self, event: UiEvent) {
         if let Some(ui) = &self.ui {
             let _ = ui.send(event);
         }
     }
+}
+
+#[objectspell::receiver]
+impl Composer for ChatView {
+    /// The page needs both ends: drafts go to the composer, events come from here.
+    async fn ready(&mut self, drafts: UnboundedSender<Draft>) {
+        let (ui, events) = mpsc::unbounded_channel();
+        app::render(drafts, events);
+        self.ui = Some(ui);
+    }
+
+    async fn message_sent(&self, _author: String, _text: String) {}
 }
 
 #[objectspell::receiver]
@@ -4380,7 +5051,7 @@ impl Portal for ChatView {
 }
 ```
 
-`examples/chat-browser/src/app.rs`:
+`examples/chat/browser/src/app.rs`:
 ```rust
 //! The page: posts, a status line, and a composer.
 
@@ -4395,6 +5066,16 @@ use yew::{html, Component, Context, Html, Properties, TargetCast};
 use crate::chat_view::UiEvent;
 use crate::composer::Draft;
 use crate::post::Post;
+
+/// Render the page into `<body>`; it lives as long as the tab.
+pub fn render(drafts: UnboundedSender<Draft>, events: UnboundedReceiver<UiEvent>) {
+    let handle = yew::Renderer::<App>::with_props(Props {
+        drafts,
+        events: Rc::new(RefCell::new(Some(events))),
+    })
+    .render();
+    std::mem::forget(handle);
+}
 
 #[derive(Properties)]
 pub struct Props {
@@ -4507,91 +5188,58 @@ impl Component for App {
 }
 ```
 
-`examples/chat-browser/src/main.rs`:
+`examples/chat/browser/src/main.rs`:
 ```rust
 //! chat-browser -- one person's side of the chat.
 //!
 //! - `Composer` lives here and sends what is typed to the room
-//! - `Room` lives in chat-server; `ChatView`, here, shows what it posts
+//! - `Room` lives in chat-server; `ChatView`, here, renders the page and shows what it posts
+//! - `Web` finds the server, as in the sketch
 
 mod app;
 mod chat_view;
 mod composer;
+mod portal;
 mod post;
 mod room;
-
-use std::cell::RefCell;
-use std::rc::Rc;
+mod web;
 
 use objectspell::Connector;
 use portalcraft::Portal;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use wasm_bindgen_futures::spawn_local;
 
-use chat_view::UiEvent;
-use composer::Draft;
-
-const DIGEST_URL: &str = "/cert-digest";
-const PORTAL_PORT: u16 = 4433;
-
 fn main() {
-    let (drafts_tx, drafts) = mpsc::unbounded_channel();
-    let (events_tx, events) = mpsc::unbounded_channel();
+    spawn_local(async {
+        let composer = composer::Composer::new();
+        let view = chat_view::ChatView::new();
+        let web = web::Web::new();
+        let portal = Portal::new();
 
-    let failed = events_tx.clone();
-    spawn_local(async move {
-        if let Err(reason) = run(drafts, events_tx).await {
-            let _ = failed.send(UiEvent::Closed(reason));
+        if let Err(error) = Connector::new().connect((composer, view, web, portal)).await {
+            web_sys::console::error_1(&error.to_string().into());
         }
     });
-
-    yew::Renderer::<app::App>::with_props(app::Props {
-        drafts: drafts_tx,
-        events: Rc::new(RefCell::new(Some(events))),
-    })
-    .render();
-}
-
-async fn run(drafts: UnboundedReceiver<Draft>, events: UnboundedSender<UiEvent>) -> Result<(), String> {
-    let digest = gloo_net::http::Request::get(DIGEST_URL)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?
-        .json::<Vec<u8>>()
-        .await
-        .map_err(|error| error.to_string())?;
-
-    let composer = composer::Composer::init(Some(drafts));
-    let view = chat_view::ChatView::init(Some(events));
-    let portal = Portal::new(server_url(), digest);
-
-    Connector::new()
-        .connect((composer, view, portal))
-        .await
-        .map_err(|error| error.to_string())
-}
-
-fn server_url() -> String {
-    let host = web_sys::window()
-        .and_then(|window| window.location().hostname().ok())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
-    format!("https://{host}:{PORTAL_PORT}")
 }
 ```
 
-If Task 10 needed the `__wasm_call_ctors` call, add the same lines to this `main`.
+`examples/chat/browser/src/web.rs` and `src/portal.rs`: the same as in `examples/simple/browser`. A
+failed digest fetch is logged to the console; a failed dial reaches the page as
+`disconnected: …` through `Portal.closed`.
 
-Root `Cargo.toml`: add `"examples/chat-server"` and `"examples/chat-browser"` to `members`, and
-`"examples/chat-server"` to `default-members`.
+If Task 1 Step 7b found the `__wasm_call_ctors` call necessary, add the same lines to this
+`main`.
+
+Root `Cargo.toml`: add `"examples/chat/server"` and `"examples/chat/browser"` to `members`, and
+`"examples/chat/server"` to `default-members`.
 
 - [ ] **Step 3: Build both sides**
 
 ```bash
 cargo clippy -p chat-server -- -D warnings
 cargo clippy -p chat-browser --target wasm32-unknown-unknown -- -D warnings
-cd examples/chat-browser && trunk build && cd ../..
+cd examples/chat/browser && trunk build && cd ../../..
 ```
-Expected: all clean, and `examples/chat-browser/dist/index.html` exists.
+Expected: all clean, and `examples/chat/browser/dist/index.html` exists.
 
 - [ ] **Step 4: Run it end to end in Chrome**
 
@@ -4602,12 +5250,14 @@ since both use the same ports. Then, in Chrome:
 3. In B, send `hi back`. Both tabs list both posts, in order.
 4. Open tab C. It shows both posts at once, the history replay, and A and B still show exactly
    two posts.
-5. Stop chat-server. Every open tab's status becomes `disconnected: … — reload to reconnect`.
+5. Stop chat-server. Within about 10 s, every open tab's status becomes
+   `disconnected: … — reload to reconnect`. A killed process sends no close, so the browser
+   notices through the idle timeout.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add Cargo.toml Cargo.lock examples/chat-server examples/chat-browser
+git add Cargo.toml Cargo.lock examples/chat/server examples/chat/browser
 git commit -m "Add the chat demo"
 ```
 
@@ -4636,12 +5286,18 @@ git commit -m "Add the chat demo"
 //! ```
 //!
 //! Receivers listen to it by name as usual (`impl View for App`), and a [`Portal`] in the
-//! topology delivers its signals and sends local ones to every peer that declares them:
+//! topology delivers its signals and sends local ones to every peer that declares them. The
+//! Portal starts when a receiver written on it says where:
 //!
 //! ```ignore
-//! let portal = Portal::new("127.0.0.1:4433")?;              // server
-//! let portal = Portal::new(url, digest);                     // browser
-//! Connector::new().connect((app, monitor, portal)).await?;
+//! #[objectspell::receiver]
+//! impl Web for Portal {
+//!     async fn configured(&mut self, addr: String) {
+//!         self.listen(addr); // in a browser: self.dial(url, cert_digest)
+//!     }
+//! }
+//!
+//! Connector::new().connect((app, monitor, web, Portal::new())).await?;
 //! ```
 //!
 //! See the README for the protocol, the examples, and the limitations.
@@ -4655,27 +5311,30 @@ Expected: no `missing_docs` warnings. Add a one-line `///` doc to any public ite
   code first. Sections, in order:
   1. **Title and intro**, in two sentences: portalcraft links ObjectSpell subsystems, on a server
      and in browsers, over WebTransport; it is a lab proof of concept.
-  2. **How it reads.** Copy the spec's "How it reads" code: the server `main.rs`, `app.rs` and the
-     `view.rs` contract; the browser `main.rs` and the `app.rs` contract. Add one sentence each on
-     contracts and on `Portal::new`.
+  2. **How it reads.** Copy the spec's "How it reads" code: the server `main.rs`, `web.rs`,
+     `portal.rs`, `app.rs` and the `view.rs` contract; the browser `main.rs`, `web.rs`,
+     `portal.rs`, `view.rs` and the `app.rs` contract. Add one sentence each on contracts and on
+     configuring the Portal: `Portal::new()`, then `listen` or `dial` from a receiver written on
+     it.
   3. **Run the examples.**
-     - The sketch: `cd examples/browser && trunk build`, then `cargo run -p server`, then open
+     - The sketch: `cd examples/simple/browser && trunk build`, then `cargo run -p simple-server`, then open
        `http://127.0.0.1:4434`.
-     - The chat: `cd examples/chat-browser && trunk build`, then `cargo run -p chat-server`, then
+     - The chat: `cd examples/chat/browser && trunk build`, then `cargo run -p chat-server`, then
        open two tabs.
      - Both need `~/lab/objectspell-rs` on branch `portalcraft`.
   4. **What crosses, and what does not.** Prose from the spec's decisions 3 and 6 and its Errors
      section, covering:
-     - the `Portal` channel (`opened()`, `closed(reason)`);
+     - the `Portal` channel (`opened()`, `closed(reason)`, and on the server
+       `listening(addr, cert_digest)`);
      - signals with no peer are dropped;
      - lifecycle signals stay local;
      - the session-open signature check;
      - graceful shutdown;
-     - the objectspell `serde` feature requirement: every emitter parameter in a subsystem must
-       be `Serialize`.
+     - the objectspell `serde` feature: a signal crosses only if all its parameters are
+       `Serialize`; the others, such as `View.ui_ready`, stay local.
   5. **Limitations.** The spec's "Out of scope" list as bullets, plus:
      - a panic in a browser handler stops the page's whole module;
-     - the `__wasm_call_ctors` note, if Task 10 needed it.
+     - the `__wasm_call_ctors` note, if Task 1 Step 7b found the call necessary.
   6. **Design:** a link to `docs/design/2026-10-02-portalcraft.md`.
 
   Never call it a port of anything; never call objectspell-rs a port.
@@ -4691,8 +5350,8 @@ over WebTransport rather than a broker. It needs two core changes and no `Transp
 listeners that run on the browser's event loop (`ListenerHandle`), and an optional `serde`
 feature with which every emitter registers an encoder (`objectspell::encoding`). Remote
 components are declared by a contract (their emitter block, under the companion's own attribute)
-and enter a topology as ordinary components implementing `AnyState`. Naming contracts are
-checked when two subsystems connect, by comparing route and parameter names.
+and enter a topology as ordinary components implementing `AnyState`. Contracts are checked when
+two subsystems connect, by comparing route and parameter names.
 ```
 
 - [ ] **Step 4: Final verification, all of it**
@@ -4701,7 +5360,7 @@ checked when two subsystems connect, by comparing route and parameter names.
 cd ~/lab/objectspell-rs && cargo test --workspace && cargo test -p objectspell --features serde \
   && cargo clippy --workspace --all-targets -- -D warnings
 cd ~/lab/portalcraft-rs && cargo test && cargo clippy --all-targets -- -D warnings
-cargo clippy -p portalcraft -p browser -p chat-browser --target wasm32-unknown-unknown -- -D warnings
+cargo clippy -p portalcraft -p simple-browser -p chat-browser --target wasm32-unknown-unknown -- -D warnings
 ```
 Expected: everything green. Then re-run the Task 10 and Task 11 browser checks once more on the
 final tree.
@@ -4713,4 +5372,12 @@ cd ~/lab/portalcraft-rs && git add README.md portalcraft/src/lib.rs
 git commit -m "Write the README and the crate documentation"
 cd ~/lab/objectspell-rs && git add docs/proposals/distributed-transports.md
 git commit -m "Point the transports proposal at the portalcraft prototype"
+```
+
+- [ ] **Step 6: Retire this plan**, as objectspell-rs did once its wiring validation was in: the
+  design doc stays as the record.
+
+```bash
+cd ~/lab/portalcraft-rs && git rm docs/plans/2026-10-04-portalcraft.md
+git commit -m "Remove the implementation plan now that it is done"
 ```
