@@ -4678,25 +4678,12 @@ then read the page and the console messages. Expected:
 - **Server stdout** shows `[Monitor] App said "OK"`, then `[Monitor] App completed`, and the
   process exits on its own.
 
-**`__wasm_call_ctors`.** Task 1 Step 7b settled whether the module's constructors run on their
-own. Outcome: _(recorded by Task 1 Step 7b)_. If they do not, this `main`
-(`examples/simple/browser/src/main.rs`) makes the call first, as `inventory`'s documentation
-prescribes, and the README's limitations say so (Task 12):
-```rust
-#[cfg(target_family = "wasm")]
-unsafe extern "C" {
-    fn __wasm_call_ctors();
-}
-
-fn main() {
-    #[cfg(target_family = "wasm")]
-    unsafe { __wasm_call_ctors() };
-    // …
-}
-```
-Without the call, nothing registered through `inventory` exists in the module: no receivers, no
-contracts and no encoders. The page then never renders and the console stays empty; no wiring
-error appears.
+**`__wasm_call_ctors`.** Task 1 Step 7b settled this on 2026-10-25: a Trunk build runs the
+module's constructors on its own (the smoke topology logged `pinged 1`, then `disconnected`), so
+this `main` does not call `__wasm_call_ctors`. If a page ever stays blank with an empty console,
+suspect this first. Without the constructors nothing registered through `inventory` exists in the
+module: no receivers, no contracts, no encoders, and no wiring error either. The fix would be to
+call `__wasm_call_ctors()` first in `main`, as `inventory`'s documentation shows.
 
 - [ ] **Step 5: Commit**
 
@@ -5226,9 +5213,6 @@ fn main() {
 failed digest fetch is logged to the console; a failed dial reaches the page as
 `disconnected: …` through `Portal.closed`.
 
-If Task 1 Step 7b found the `__wasm_call_ctors` call necessary, add the same lines to this
-`main`.
-
 Root `Cargo.toml`: add `"examples/chat/server"` and `"examples/chat/browser"` to `members`, and
 `"examples/chat/server"` to `default-members`.
 
@@ -5333,8 +5317,7 @@ Expected: no `missing_docs` warnings. Add a one-line `///` doc to any public ite
      - the objectspell `serde` feature: a signal crosses only if all its parameters are
        `Serialize`; the others, such as `View.ui_ready`, stay local.
   5. **Limitations.** The spec's "Out of scope" list as bullets, plus:
-     - a panic in a browser handler stops the page's whole module;
-     - the `__wasm_call_ctors` note, if Task 1 Step 7b found the call necessary.
+     - a panic in a browser handler stops the page's whole module.
   6. **Design:** a link to `docs/design/2026-10-02-portalcraft.md`.
 
   Never call it a port of anything; never call objectspell-rs a port.
