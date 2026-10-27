@@ -2,9 +2,11 @@
 resolver = "3"
 members = [
     "portalcraft",
+    "portalcraft-macros",
 ]
 default-members = [
     "portalcraft",
+    "portalcraft-macros",
 ]
 
 [workspace.package]

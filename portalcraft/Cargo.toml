@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 objectspell = { path = "../../objectspell-rs/objectspell", features = ["serde"] }
+portalcraft-macros = { path = "../portalcraft-macros" }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["alloc"] }
 tracing = "0.1"

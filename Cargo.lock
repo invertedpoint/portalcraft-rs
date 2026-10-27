@@ -193,10 +193,20 @@ name = "portalcraft"
 version = "0.1.0"
 dependencies = [
  "objectspell",
+ "portalcraft-macros",
  "postcard",
  "serde",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "portalcraft-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
