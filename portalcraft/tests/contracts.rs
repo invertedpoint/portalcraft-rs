@@ -56,6 +56,15 @@ mod bell {
     }
 }
 
+mod relay {
+    //! relay -- a contract whose parameters share names with the decoder's own variables
+
+    #[portalcraft::emitter]
+    pub trait Relay {
+        async fn forwarded(route: String, bytes: Vec<u8>);
+    }
+}
+
 fn contract(channel: &str) -> &'static ContractRegistration {
     contracts()
         .find(|registration| registration.channel == channel)
@@ -137,4 +146,15 @@ fn an_undeclared_route_is_an_error() {
         error.to_string(),
         "App.vanished: not a signal this channel declares"
     );
+}
+
+#[test]
+fn a_parameter_may_share_a_name_with_the_decoders_variables() {
+    let bytes = postcard::to_allocvec(&("north".to_string(), vec![1u8, 2])).unwrap();
+
+    let signal = (contract("Relay").decode)("forwarded", &bytes).unwrap();
+
+    assert_eq!(signal.route, "forwarded");
+    assert_eq!(signal.param::<String>("route"), Some("north".to_string()));
+    assert_eq!(signal.param::<Vec<u8>>("bytes"), Some(vec![1, 2]));
 }

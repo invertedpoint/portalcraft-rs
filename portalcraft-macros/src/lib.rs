@@ -59,7 +59,7 @@ pub fn emitter(_attr: TokenStream, item: TokenStream) -> TokenStream {
             #route => {
                 let (#(#idents,)*): (#(#types,)*) =
                     ::portalcraft::__private::decode_args(#channel, route, bytes)?;
-                Ok(::portalcraft::__private::Signal::new(#channel, route)
+                Ok(::portalcraft::__private::Signal::new(#channel, #route)
                     #(.with_param(#names, #idents))*)
             }
         });
