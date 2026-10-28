@@ -1,7 +1,9 @@
 //! Link ObjectSpell subsystems, on a server and in browsers, over WebTransport.
 
 mod handshake;
+mod hub;
 pub mod registry;
+mod stand_in;
 #[cfg(test)]
 mod testing;
 pub mod wire;

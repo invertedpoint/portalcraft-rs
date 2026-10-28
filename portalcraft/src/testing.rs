@@ -68,3 +68,12 @@ pub(crate) fn spec(channel: &str, routes: &[(&str, &[&str])]) -> ChannelSpec {
             .collect(),
     }
 }
+
+/// A receiver wired to `injector`, as the Connector would wire one.
+pub(crate) fn receiver_of(
+    injector: &crate::stand_in::Injector,
+) -> tokio::sync::mpsc::UnboundedReceiver<Signal> {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    injector.connect(sender);
+    receiver
+}
