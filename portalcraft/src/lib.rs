@@ -3,6 +3,7 @@
 mod handshake;
 mod hub;
 pub mod registry;
+mod session;
 mod stand_in;
 #[cfg(test)]
 mod testing;
