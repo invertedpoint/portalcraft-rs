@@ -105,7 +105,8 @@ pub struct Peer {
 impl Peer {
     pub async fn dial(port: u16, digest: [u8; 32]) -> Peer {
         let config = ClientConfig::builder()
-            .with_bind_default()
+            // Loopback only: a dual-stack socket can lose replies to another program's IPv4 socket.
+            .with_bind_address("127.0.0.1:0".parse().unwrap())
             .with_server_certificate_hashes([Sha256Digest::from(digest)])
             .build();
         let endpoint = Endpoint::client(config).unwrap();
