@@ -1,7 +1,13 @@
 //! Link ObjectSpell subsystems, on a server and in browsers, over WebTransport.
 
+// Lets `::portalcraft::…` paths in macro output resolve inside this crate too.
+extern crate self as portalcraft;
+
 mod handshake;
 mod hub;
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
+mod portal;
 pub mod registry;
 mod session;
 mod stand_in;
@@ -9,9 +15,7 @@ mod stand_in;
 mod testing;
 pub mod wire;
 
-// Lets `::portalcraft::…` paths in macro output resolve inside this crate too.
-extern crate self as portalcraft;
-
+pub use portal::Portal;
 pub use portalcraft_macros::emitter;
 
 #[doc(hidden)]

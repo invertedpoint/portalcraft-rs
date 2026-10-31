@@ -16,5 +16,9 @@ postcard = { version = "1", features = ["alloc"] }
 tracing = "0.1"
 tokio = { version = "1", features = ["sync", "macros"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wtransport = "0.7.2"
+tokio = { version = "1", features = ["sync", "macros", "rt", "time"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
