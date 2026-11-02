@@ -3,6 +3,8 @@
 // Lets `::portalcraft::…` paths in macro output resolve inside this crate too.
 extern crate self as portalcraft;
 
+#[cfg(target_arch = "wasm32")]
+mod browser;
 mod handshake;
 mod hub;
 #[cfg(not(target_arch = "wasm32"))]
