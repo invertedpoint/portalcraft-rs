@@ -45,15 +45,15 @@ async fn run(url: String, cert_digest: Vec<u8>, hub: Hub, stop: oneshot::Receive
 
     let transport = match connect(&url, &cert_digest).await {
         Ok(transport) => transport,
-        Err(reason) => return hub.fail(&format!("cannot reach {url}: {reason}")),
+        Err(reason) => return fail(&hub, &format!("cannot reach {url}: {reason}")),
     };
     let stream = match transport.create_bidirectional_stream().await {
         Ok(stream) => stream,
-        Err(error) => return hub.fail(&js_error(error)),
+        Err(error) => return fail(&hub, &js_error(error)),
     };
     let writer = match stream.writable().get_writer() {
         Ok(writer) => writer,
-        Err(error) => return hub.fail(&js_error(error)),
+        Err(error) => return fail(&hub, &js_error(error)),
     };
 
     let (inbound_tx, mut inbound) = mpsc::unbounded_channel();
@@ -113,6 +113,12 @@ async fn run(url: String, cert_digest: Vec<u8>, hub: Hub, stop: oneshot::Receive
             transport.close();
         }
     }
+}
+
+/// Log why the session could not be set up, and report it as `Portal.closed(reason)`.
+fn fail(hub: &Hub, reason: &str) {
+    tracing::error!("{reason}");
+    hub.fail(reason);
 }
 
 async fn connect(url: &str, cert_digest: &[u8]) -> Result<WebTransport, String> {
