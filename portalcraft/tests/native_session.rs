@@ -192,7 +192,12 @@ async fn a_peer_declaring_a_contract_differently_is_refused() {
             reason.starts_with("channel Echo is declared differently"),
             "{reason}"
         );
-        assert_eq!(peer.hear().await, None, "the server ends a refused session");
+        assert_eq!(
+            peer.hear().await,
+            Some(Message::Refused(reason)),
+            "the server tells the peer why"
+        );
+        assert_eq!(peer.hear().await, None, "and ends a refused session");
     };
 
     tokio::select! {

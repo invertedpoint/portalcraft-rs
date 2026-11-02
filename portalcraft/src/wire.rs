@@ -1,7 +1,7 @@
 //! What crosses the wire: length-prefixed frames, each carrying one postcard-encoded message.
 //!
 //! A session is one bidirectional stream. Each side sends its [`Hello`] first, then any number of
-//! [`Envelope`]s.
+//! [`Envelope`]s. A side that refuses the session sends a last [`Message::Refused`], saying why.
 
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +60,8 @@ pub enum Message {
     Hello(Hello),
     /// A signal.
     Signal(Envelope),
+    /// Sent last by a side that refuses the session: why.
+    Refused(String),
 }
 
 impl Message {

@@ -4,6 +4,9 @@
 //! says how its stream ended: closed, or broken by a bad frame. Both sides say hello; if the
 //! hellos agree, signals flow until either side stops or the Portal shuts down. Anything
 //! unexpected from the peer ends the session — never the program.
+//!
+//! A side that refuses the session sends its reason as a last message, because a page never sees
+//! a QUIC close reason. The peer ends the session with that reason.
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -18,9 +21,10 @@ pub(crate) type Inbound = UnboundedReceiver<Result<Vec<u8>, Ending>>;
 /// Why a session ended.
 #[derive(Debug)]
 pub(crate) enum Ending {
-    /// The transport ended: the peer closed, or the connection broke.
+    /// The peer ended it: the transport ended (the peer closed, or the connection broke), or the
+    /// peer refused the session and said why.
     Peer(String),
-    /// This side ended it: the peer said something it should not have.
+    /// This side ended it: the peer said something it should not have. The peer is told why.
     Refused(String),
     /// The Portal is shutting down. What was queued is still to be sent.
     Shutdown,
@@ -33,12 +37,18 @@ impl Ending {
             Self::Shutdown => "the portal shut down",
         }
     }
+
+    /// The peer refused the session, saying `reason`.
+    fn peer_refused(reason: &str) -> Self {
+        Self::Peer(format!("the peer refused the session: {reason}"))
+    }
 }
 
 /// Run one session to its end. `Portal.opened` and `Portal.closed` are emitted through the hub.
 ///
 /// On every ending the session's outbound sender is dropped, so the transport's writer sends
-/// what is queued and then stops.
+/// what is queued and then stops. When this side refuses the session, the last thing queued is
+/// `Message::Refused` with the reason.
 pub(crate) async fn run(
     hub: &Hub,
     inbound: &mut Inbound,
@@ -48,6 +58,7 @@ pub(crate) async fn run(
         Ok(agreement) => agreement,
         Err(ending) => {
             hub.fail(ending.reason());
+            tell_why(&outbound, &ending);
             return ending;
         }
     };
@@ -55,7 +66,8 @@ pub(crate) async fn run(
         tracing::warn!("this side imports {channel}, but the peer does not export it");
     }
 
-    let id = hub.open(agreement.send, outbound);
+    // The hub keeps one sender, to queue signals; this clone is for the last word.
+    let id = hub.open(agreement.send, outbound.clone());
     let mut shutdown = hub.watch_shutdown();
     let ending = loop {
         if *shutdown.borrow_and_update() {
@@ -77,11 +89,25 @@ pub(crate) async fn run(
                 Ok(Message::Hello(_)) => {
                     break Ending::Refused("the peer said hello twice".to_string());
                 }
+                Ok(Message::Refused(reason)) => break Ending::peer_refused(&reason),
             },
         }
     };
     hub.close(id, ending.reason());
+    // The hub dropped the session and picks it for no more signals, so the reason goes last.
+    tell_why(&outbound, &ending);
     ending
+}
+
+/// If this side refused the session, queue the reason for the peer. A reason that does not fit
+/// a frame is not sent.
+fn tell_why(outbound: &UnboundedSender<Vec<u8>>, ending: &Ending) {
+    let Ending::Refused(reason) = ending else {
+        return;
+    };
+    if let Ok(frame) = Message::Refused(reason.clone()).to_frame() {
+        let _ = outbound.send(frame);
+    }
 }
 
 async fn greet(
@@ -101,6 +127,7 @@ async fn greet(
         Message::Signal(_) => Err(Ending::Refused(
             "the peer sent a signal before its hello".to_string(),
         )),
+        Message::Refused(reason) => Err(Ending::peer_refused(&reason)),
     }
 }
 
@@ -228,6 +255,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_before_the_hello_is_told_to_the_peer() {
+        let (hub, _, _) = hub();
+        let (mut peer, session) = start(&hub);
+
+        peer.say(&Message::Signal(Envelope {
+            channel: "Pinger".into(),
+            route: "armed".into(),
+            payload: vec![],
+        }));
+
+        let Ending::Refused(reason) = session.await.unwrap() else {
+            panic!("not refused")
+        };
+        assert_eq!(peer.hear().await, Some(Message::Hello(hub.hello().clone())));
+        assert_eq!(peer.hear().await, Some(Message::Refused(reason)));
+        assert_eq!(
+            peer.hear().await,
+            None,
+            "and then the session stops sending"
+        );
+    }
+
+    #[tokio::test]
     async fn signals_cross_both_ways_once_hellos_agree() {
         let (hub, pinger, portal) = hub();
         let mut stand_in = receiver_of(&pinger);
@@ -271,6 +321,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_after_the_hello_is_told_to_the_peer_last() {
+        let (hub, _, portal) = hub();
+        let mut lifecycle = receiver_of(&portal);
+        let (mut peer, session) = start(&hub);
+        greeted(&mut peer).await;
+        assert_eq!(lifecycle.recv().await.unwrap().route, "opened");
+
+        hub.export(&Signal::new("Bell", "rang").with_param("times", 1u32));
+        peer.say(&Message::Signal(Envelope {
+            channel: "Pinger".into(),
+            route: "pinged".into(),
+            payload: vec![0xff; 6],
+        }));
+
+        let Ending::Refused(reason) = session.await.unwrap() else {
+            panic!("not refused")
+        };
+        assert!(
+            matches!(peer.hear().await, Some(Message::Signal(_))),
+            "what was queued comes first"
+        );
+        assert_eq!(peer.hear().await, Some(Message::Refused(reason.clone())));
+        assert_eq!(
+            peer.hear().await,
+            None,
+            "and then the session stops sending"
+        );
+        assert_eq!(
+            lifecycle.recv().await.unwrap().param::<String>("reason"),
+            Some(reason),
+            "the peer is told what this side reports"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_framing_error_from_the_transport_is_told_to_the_peer() {
+        let (hub, _, _) = hub();
+        let (mut peer, session) = start(&hub);
+        greeted(&mut peer).await;
+
+        let why = "frame of 70000 bytes exceeds the 65536-byte limit".to_string();
+        peer.to_session
+            .send(Err(Ending::Refused(why.clone())))
+            .unwrap();
+
+        assert!(matches!(session.await.unwrap(), Ending::Refused(_)));
+        assert_eq!(peer.hear().await, Some(Message::Refused(why)));
+        assert_eq!(peer.hear().await, None);
+    }
+
+    #[tokio::test]
     async fn bytes_that_are_not_a_message_end_the_session() {
         let (hub, _, _) = hub();
         let (peer, session) = start(&hub);
@@ -300,6 +401,44 @@ mod tests {
             Some("connection reset".to_string())
         );
         assert_eq!(hub.sessions(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_peer_refusing_ends_the_session_with_its_reason() {
+        let (hub, _, portal) = hub();
+        let mut lifecycle = receiver_of(&portal);
+        let (mut peer, session) = start(&hub);
+        greeted(&mut peer).await;
+        assert_eq!(lifecycle.recv().await.unwrap().route, "opened");
+
+        peer.say(&Message::Refused("nothing agreed".into()));
+
+        let reason = "the peer refused the session: nothing agreed";
+        assert!(matches!(session.await.unwrap(), Ending::Peer(why) if why == reason));
+        assert_eq!(
+            lifecycle.recv().await.unwrap().param::<String>("reason"),
+            Some(reason.to_string())
+        );
+        assert_eq!(peer.hear().await, None, "a refusal is not answered");
+        assert_eq!(hub.sessions(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_peer_refusing_instead_of_saying_hello_ends_the_session_with_its_reason() {
+        let (hub, _, portal) = hub();
+        let mut lifecycle = receiver_of(&portal);
+        let (mut peer, session) = start(&hub);
+
+        peer.say(&Message::Refused("no room".into()));
+
+        let reason = "the peer refused the session: no room";
+        assert!(matches!(session.await.unwrap(), Ending::Peer(why) if why == reason));
+        assert_eq!(
+            lifecycle.recv().await.unwrap().param::<String>("reason"),
+            Some(reason.to_string())
+        );
+        assert_eq!(peer.hear().await, Some(Message::Hello(hub.hello().clone())));
+        assert_eq!(peer.hear().await, None, "a refusal is not answered");
     }
 
     #[tokio::test]

@@ -407,6 +407,9 @@ For `#[portalcraft::emitter] pub trait View { async fn updated(); }` it emits on
   parameter names; types are never compared, because `type_name` differs across crates for the
   same struct. A type mismatch surfaces as a decode error. Exports list only the routes that
   cross.
+- A side that refuses the session sends `Message::Refused(reason)` as its last frame, and the
+  peer ends the session with that reason. The reason travels in the stream because a page never
+  sees a QUIC close reason, and wtransport sends no WebTransport close capsule.
 - Hello rules:
   - A channel one side imports and the other exports must be declared the same way, or the
     session closes with a reason naming both declarations.
@@ -559,3 +562,5 @@ Dependencies:
 - **2026-10-25:** a review before implementation. The server now closes a peer that stays silent
   for 10 s, a bad frame refuses the session as the Errors section requires, and the sketch
   listens on 127.0.0.1.
+- **2026-11-02:** the review of the browser transport found that a refusal's reason reached only
+  the side that refused. A refusing side now sends the reason as its last frame.
