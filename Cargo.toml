@@ -3,10 +3,13 @@ resolver = "3"
 members = [
     "portalcraft",
     "portalcraft-macros",
+    "examples/simple/server",
+    "examples/simple/browser",
 ]
 default-members = [
     "portalcraft",
     "portalcraft-macros",
+    "examples/simple/server",
 ]
 
 [workspace.package]

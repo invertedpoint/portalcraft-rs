@@ -1,0 +1,15 @@
+[package]
+name = "simple-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+objectspell = { path = "../../../../objectspell-rs/objectspell" }
+portalcraft = { path = "../../../portalcraft" }
+tokio = { version = "1", features = ["sync"] }
+yew = { version = "0.22.0", features = ["csr"] }
+wasm-bindgen-futures = "0.4.79"
+gloo-net = { version = "0.7.0", default-features = false, features = ["http", "json"] }
+web-sys = { version = "0.3.106", features = ["console", "Location", "Window"] }
