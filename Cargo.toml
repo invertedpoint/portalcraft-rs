@@ -5,11 +5,14 @@ members = [
     "portalcraft-macros",
     "examples/simple/server",
     "examples/simple/browser",
+    "examples/chat/server",
+    "examples/chat/browser",
 ]
 default-members = [
     "portalcraft",
     "portalcraft-macros",
     "examples/simple/server",
+    "examples/chat/server",
 ]
 
 [workspace.package]

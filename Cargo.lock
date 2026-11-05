@@ -216,6 +216,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "chat-browser"
+version = "0.1.0"
+dependencies = [
+ "gloo-net 0.7.0",
+ "js-sys",
+ "objectspell",
+ "portalcraft",
+ "serde",
+ "tokio",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "yew",
+]
+
+[[package]]
+name = "chat-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "objectspell",
+ "portalcraft",
+ "serde",
+ "tokio",
+ "tower-http",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
