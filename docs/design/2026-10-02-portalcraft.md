@@ -440,8 +440,8 @@ For `#[portalcraft::emitter] pub trait View { async fn updated(); }` it emits on
 - Both sides configure their Portal with a `Web` component, as in the sketch.
 - `chat-server`: `Room` (local) listens to the contract `Composer`.
   - It keeps a bounded history.
-  - On `Portal.opened` it emits `history_replayed(posts)`; tabs replace their list, so this is
-    idempotent.
+  - On `Portal.opened` it emits `history_replayed(posts)`. A tab keeps only the first replay it
+    receives, so a tab that opens later leaves the open ones as they are.
 - `chat-browser` (Yew):
   - `Composer` (local) is fed by the UI through a channel. It makes the channel on `connected`
     and hands the sending end over with a local `ready(drafts)`; a receiving end is not `Clone`,
@@ -564,3 +564,5 @@ Dependencies:
   listens on 127.0.0.1.
 - **2026-11-02:** the review of the browser transport found that a refusal's reason reached only
   the side that refused. A refusing side now sends the reason as its last frame.
+- **2026-11-06:** the review of the chat demo found that each replay of the room's bounded
+  history cut the open tabs back to 25 posts. A tab now keeps only the first replay it receives.

@@ -58,8 +58,8 @@ impl Composer for Room {
 impl Portal for Room {
     async fn listening(&self, _addr: String, _cert_digest: Vec<u8>) {}
 
-    /// A new tab gets the conversation so far. Every tab receives it and replaces its list,
-    /// so the tabs already open are unaffected.
+    /// A new tab gets the conversation so far. Every tab receives it, but a tab keeps only
+    /// the first replay it gets, so the tabs already open are unaffected.
     async fn opened(&self) {
         self.history_replayed(self.history.clone()).await;
     }

@@ -44,6 +44,8 @@ pub enum Msg {
 
 pub struct App {
     posts: Vec<Post>,
+    /// Whether this page has its history; later replays are for tabs that opened after it.
+    replayed: bool,
     status: String,
     author: String,
     text: String,
@@ -64,6 +66,7 @@ impl Component for App {
         }
         Self {
             posts: Vec::new(),
+            replayed: false,
             status: "connecting…".to_string(),
             author: format!("guest-{:04}", (js_sys::Math::random() * 10_000.0) as u32),
             text: String::new(),
@@ -73,7 +76,13 @@ impl Component for App {
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         match msg {
             Msg::Event(UiEvent::Posted(post)) => self.posts.push(post),
-            Msg::Event(UiEvent::Replayed(posts)) => self.posts = posts,
+            Msg::Event(UiEvent::Replayed(posts)) => {
+                if self.replayed {
+                    return false;
+                }
+                self.posts = posts;
+                self.replayed = true;
+            }
             Msg::Event(UiEvent::Opened) => self.status = "connected".to_string(),
             Msg::Event(UiEvent::Closed(reason)) => {
                 self.status = format!("disconnected: {reason} — reload to reconnect");
