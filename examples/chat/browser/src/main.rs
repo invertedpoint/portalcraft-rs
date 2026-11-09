@@ -17,6 +17,13 @@ use portalcraft::Portal;
 use wasm_bindgen_futures::spawn_local;
 
 fn main() {
+    // Show portalcraft's warnings and errors in the browser's console.
+    tracing_wasm::set_as_global_default_with_config(
+        tracing_wasm::WASMLayerConfigBuilder::new()
+            .set_max_level(tracing::Level::WARN)
+            .build(),
+    );
+
     spawn_local(async {
         let composer = composer::Composer::new();
         let view = chat_view::ChatView::new();
