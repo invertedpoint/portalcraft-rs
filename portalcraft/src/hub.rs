@@ -96,8 +96,8 @@ impl Hub {
         id
     }
 
-    /// Forget a session — dropping its outbound sender, so its writer drains and ends — and
-    /// emit `Portal.closed(reason)`. Closing twice reports once.
+    /// Forget a session and emit `Portal.closed(reason)`. Closing twice reports once. This drops
+    /// the hub's sender for the session; its writer ends once the session drops its own.
     pub(crate) fn close(&self, id: u64, reason: &str) {
         let removed = self.lock().open.remove(&id);
         if removed.is_some() {

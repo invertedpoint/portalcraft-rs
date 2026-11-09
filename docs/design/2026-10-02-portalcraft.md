@@ -353,7 +353,10 @@ For `#[portalcraft::emitter] pub trait View { async fn updated(); }` it emits on
 ```
 
 - Parameter types must be `DeserializeOwned + Clone + Send + Sync + 'static`.
-- Decoding never panics: an undeclared route or undecodable bytes are a `CodecError`.
+- Decoding never panics: an undeclared route or undecodable bytes are a `CodecError`. The exception
+  is a recursive parameter type: postcard has no nesting limit, so a peer can exhaust the stack
+  with one deeply nested payload, which aborts a native process. No contract here is recursive; a
+  depth-limited decoder is left for a decision to publish.
 - A contract and a local component with the same name in one topology are rejected by
   objectspell (`DuplicateName`).
 
@@ -391,10 +394,11 @@ For `#[portalcraft::emitter] pub trait View { async fn updated(); }` it emits on
 - **Session** (`session.rs`): transport-agnostic logic over two in-memory pipes: frame payloads in,
   framed bytes out. It runs the hello exchange, the signature check and the demux. The transport
   also reports how its stream ended: closed, or broken by a bad frame, which refuses the session.
-- **Graceful shutdown.** `Hub::shutdown` drops every session's outbound sender. Each writer then
-  drains its queue, finishes its stream and closes the connection. A signal emitted just before
-  `disconnect()` (`App.completed` in the sketch) is in the Portal's queue ahead of `disconnected`,
-  so it still reaches the browsers.
+- **Graceful shutdown.** `Hub::shutdown` raises a flag that every session watches, including one
+  that opens later. Each session then ends, which drops its senders, so its writer drains its queue,
+  finishes its stream and closes the connection. A signal emitted just before `disconnect()`
+  (`App.completed` in the sketch) is in the Portal's queue ahead of `disconnected`, so it still
+  reaches the browsers.
 
 ### Wire protocol
 
@@ -404,9 +408,10 @@ For `#[portalcraft::emitter] pub trait View { async fn updated(); }` it emits on
   `FrameDecoder` used on both targets.
 - `Message::Hello { protocol: 1, imports: [ChannelSpec], exports: [ChannelSpec] }` is sent once by
   each side; then `Message::Signal { channel, route, payload }`. `ChannelSpec` is route names and
-  parameter names; types are never compared, because `type_name` differs across crates for the
-  same struct. A type mismatch surfaces as a decode error. Exports list only the routes that
-  cross.
+  parameter names; types are never compared, because `type_name` differs across crates for the same
+  struct. A type mismatch usually surfaces as a decode error, but types that encode alike (`u32` and
+  `u64`, `String` and `Vec<u8>`, structs of the same shape) decode silently into wrong values, so
+  shared types must be kept in step by hand. Exports list only the routes that cross.
 - A side that refuses the session sends `Message::Refused(reason)` as its last frame, and the
   peer ends the session with that reason. The reason travels in the stream because a page never
   sees a QUIC close reason, and wtransport sends no WebTransport close capsule.
@@ -566,3 +571,12 @@ Dependencies:
   the side that refused. A refusing side now sends the reason as its last frame.
 - **2026-11-06:** the review of the chat demo found that each replay of the room's bounded
   history cut the open tabs back to 25 posts. A tab now keeps only the first replay it receives.
+- **2026-11-09:** the final review found three claims that went further than the code, and the text
+  now matches it. A recursive contract type lets a peer exhaust the stack, because postcard has no
+  nesting limit. Types that encode alike decode silently. `Hub::shutdown` raises a flag that every
+  session watches instead of dropping senders. Two items stay open. On a multi-threaded runtime,
+  `disconnected` can reach the Portal ahead of a signal emitted just before `disconnect()`, in a
+  narrow race, because objectspell wires the Connector's own receiver first; wiring it last is left
+  for merging objectspell's `portalcraft` branch. And before any decision to publish: depth-limited
+  decoding, a hello timeout and a cap on sessions, an Origin check, and one export per channel name
+  when two compiled-in emitters share one.

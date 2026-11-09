@@ -5,7 +5,7 @@ lab proof of concept.
 
 ## How it reads
 
-This is the sketch in [`examples/simple`](examples/simple), trimmed. `App` and `Monitor` live on
+This is the sketch in [`examples/simple`](examples/simple), simplified. `App` and `Monitor` live on
 the server, `View` and `Dashboard` in the browser. Each side is an ordinary ObjectSpell topology
 with its own `Connector`.
 
@@ -227,9 +227,10 @@ on: listeners that run on a browser's event loop, and the optional `serde` featu
 example from the repository root.
 
 The Portal listens on `127.0.0.1:4433` (UDP). The server serves the page, and the certificate
-digest it pins, on `127.0.0.1:4434`. Both ports must be free.
+digest it pins, on `127.0.0.1:4434`. Both ports must be free. Open the pages at `127.0.0.1`, not
+`localhost`: a page dials the host it was loaded from, and in Chrome a dial to `localhost` fails.
 
-**The sketch** is the code above.
+**The sketch** is the full version of the code above.
 
 ```sh
 cd examples/simple/browser && trunk build
@@ -248,10 +249,10 @@ cd examples/chat/browser && trunk build
 cargo run -p chat-server
 ```
 
-Then open `http://127.0.0.1:4434` in two tabs. Each tab sees the other's messages. The room
-replays its history when a session opens. A tab keeps only the first replay it receives, so a tab
-that opens later leaves the open ones as they are. Stop the server, and the open tabs report why
-the session closed.
+Then open `http://127.0.0.1:4434` in two tabs. Each tab sees the other's messages. The room replays
+its history when a session opens. A tab keeps only the first replay it receives, so a tab that opens
+later leaves the open ones as they are. Stop the server, and within about ten seconds the open tabs
+report why the session closed.
 
 ## What crosses, and what does not
 
@@ -275,13 +276,15 @@ big-endian length followed by a postcard-encoded message of at most 64 KiB. Each
   local emitter that has no receivers. That is why `App` speaks on `Portal.opened`, not on
   `Connector.connected`: the server connects before any browser exists.
 - **Lifecycle stays local.** `Connector.connected` and `Connector.disconnected` never cross.
-- **Every session opens with a signature check.** Each side says what it imports (its contracts)
-  and what it exports (its local components whose signals can cross). A channel that one side
-  imports and the other exports must be declared the same way: the same signals, with the same
-  parameter names in the same order. The protocol version must match too. Types are never
-  compared, so a type mismatch shows up as a decode error. A mismatch closes the session with a
-  reason that names both declarations. An import that nobody exports is only logged. A signal is
-  accepted only on an agreed channel.
+- **Every session opens with a signature check.** Each side says what it imports (its contracts) and
+  what it exports (its local components whose signals can cross). A channel that one side imports
+  and the other exports must be declared the same way: the same signals, with the same parameter
+  names in the same order. The protocol version must match too. A mismatch closes the session with a
+  reason that names both declarations. Types are never compared. A type mismatch usually shows up as
+  a decode error, but types that encode alike decode silently into wrong values: `u32` and `u64`,
+  `String` and `Vec<u8>`, or structs of the same shape. Shared types, such as the chat's `Post`,
+  must be kept in step by hand. An import that nobody exports is only logged. A signal is accepted
+  only on an agreed channel.
 - **A refusal carries its reason.** A side that refuses a session sends its reason as its last
   frame (`Message::Refused`), because a page never sees a QUIC close reason. Both sides then report
   it in `Portal.closed(reason)`.
@@ -296,12 +299,13 @@ big-endian length followed by a postcard-encoded message of at most 64 KiB. Each
   therefore shows when a session opens, as a hello mismatch naming the channel, not at compile
   time.
 
-Four things close a session, and only that session, with a reason: a hello mismatch, an
-undecodable payload, a signal on a channel that was not agreed, and an oversized frame. The reason
-is logged on the server and reported as `Portal.closed(reason)` on both sides. A failed `listen` or
-`dial` is logged and reported the same way, and the topology keeps running. A second `listen` or
-`dial` is ignored and logged. A signal that cannot be encoded or framed is dropped and logged.
-Wiring problems come back from `connect()` as `WiringError`, as in any ObjectSpell topology.
+Four errors close a session, and only that session, with a reason: a hello mismatch, an undecodable
+payload, a signal on a channel that was not agreed, and an oversized frame. The reason is logged on
+the server and reported as `Portal.closed(reason)` on both sides. A failed `listen` or `dial` is
+logged and reported as `Portal.closed(reason)` on that side, and the topology keeps running. A
+second `listen` or `dial` is ignored and logged. A signal that cannot be encoded or framed is
+dropped and logged. Wiring problems come back from `connect()` as `WiringError`, as in any
+ObjectSpell topology.
 
 ## Limitations
 
@@ -314,6 +318,8 @@ Not in this version:
 - Backpressure: queues stay unbounded.
 - Datagrams.
 - Schema evolution and type-level signature checks.
+- A nesting limit when decoding: postcard has none, so with a recursive contract type a peer can
+  exhaust the stack with one deeply nested payload.
 - Custom certificates and authentication beyond certificate-hash pinning.
 - Publishing: every crate has `publish = false`.
 - Panic recovery: a panic in a browser handler stops the page's whole module.
