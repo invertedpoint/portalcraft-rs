@@ -175,6 +175,14 @@ async fn read_bytes(
     }
 }
 
+/// An error's text: a JavaScript `Error` as its `toString()`, a thrown string as is, and
+/// anything else in its debug form.
 fn js_error(error: JsValue) -> String {
-    error.as_string().unwrap_or_else(|| format!("{error:?}"))
+    if let Some(text) = error.as_string() {
+        return text;
+    }
+    match error.dyn_ref::<js_sys::Error>() {
+        Some(error) => String::from(error.to_string()),
+        None => format!("{error:?}"),
+    }
 }
