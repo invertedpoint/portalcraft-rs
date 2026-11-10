@@ -3,7 +3,8 @@
 //! The transport turns its stream into two pipes: frame payloads in, complete frames out. It also
 //! says how its stream ended: closed, or broken by a bad frame. Both sides say hello; if the
 //! hellos agree, signals flow until either side stops or the Portal shuts down. Anything
-//! unexpected from the peer ends the session — never the program.
+//! unexpected from the peer ends the session, not the program. The one exception is a recursive
+//! contract type: postcard has no nesting limit, so a deeply nested payload can exhaust the stack.
 //!
 //! A side that refuses the session sends its reason as a last message, because a page never sees
 //! a QUIC close reason. The peer ends the session with that reason.

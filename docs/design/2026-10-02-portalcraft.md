@@ -409,9 +409,9 @@ For `#[portalcraft::emitter] pub trait View { async fn updated(); }` it emits on
 - `Message::Hello { protocol: 1, imports: [ChannelSpec], exports: [ChannelSpec] }` is sent once by
   each side; then `Message::Signal { channel, route, payload }`. `ChannelSpec` is route names and
   parameter names; types are never compared, because `type_name` differs across crates for the same
-  struct. A type mismatch usually surfaces as a decode error, but types that encode alike (`u32` and
-  `u64`, `String` and `Vec<u8>`, structs of the same shape) decode silently into wrong values, so
-  shared types must be kept in step by hand. Exports list only the routes that cross.
+  struct. A type mismatch usually surfaces as a decode error, but types that encode alike (`i32` and
+  `u32`, `u8` and `i8`, structs of the same shape) decode silently into wrong values, so shared
+  types must be kept in step by hand. Exports list only the routes that cross.
 - A side that refuses the session sends `Message::Refused(reason)` as its last frame, and the
   peer ends the session with that reason. The reason travels in the stream because a page never
   sees a QUIC close reason, and wtransport sends no WebTransport close capsule.

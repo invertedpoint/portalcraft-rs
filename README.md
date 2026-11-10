@@ -281,10 +281,10 @@ big-endian length followed by a postcard-encoded message of at most 64 KiB. Each
   and the other exports must be declared the same way: the same signals, with the same parameter
   names in the same order. The protocol version must match too. A mismatch closes the session with a
   reason that names both declarations. Types are never compared. A type mismatch usually shows up as
-  a decode error, but types that encode alike decode silently into wrong values: `u32` and `u64`,
-  `String` and `Vec<u8>`, or structs of the same shape. Shared types, such as the chat's `Post`,
-  must be kept in step by hand. An import that nobody exports is only logged. A signal is accepted
-  only on an agreed channel.
+  a decode error, but types that encode alike decode silently into wrong values: `i32` and `u32`,
+  `u8` and `i8`, or structs of the same shape. Shared types, such as the chat's `Post`, must be kept
+  in step by hand. An import that nobody exports is only logged. A signal is accepted only on an
+  agreed channel.
 - **A refusal carries its reason.** A side that refuses a session sends its reason as its last
   frame (`Message::Refused`), because a page never sees a QUIC close reason. Both sides then report
   it in `Portal.closed(reason)`.
