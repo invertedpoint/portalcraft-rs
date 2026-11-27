@@ -28,8 +28,9 @@ use crate::stand_in::{Injector, StandIn};
 /// It emits on its own channel, `Portal`: per session, `opened()` once the peers' hellos agree
 /// and `closed(reason: String)` when the session ends. `closed` also reports a session refused
 /// before it opened, and a failed `listen` or `dial`. A server Portal also emits
-/// `listening(addr: String, cert_digest: Vec<u8>)` once bound. A signal no peer imports is
-/// dropped, so a component that needs a peer should act on `opened`.
+/// `listening(addr: String, cert_digest: Vec<u8>)` once bound. From `Connector.disconnecting` on, it
+/// emits none of these. A signal no peer imports is dropped, so a component that needs a peer
+/// should act on `opened`.
 pub struct Portal {
     pub(crate) hub: Hub,
     /// The Portal's own channel, shared with the hub.
