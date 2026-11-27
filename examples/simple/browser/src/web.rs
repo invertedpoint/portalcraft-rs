@@ -34,6 +34,8 @@ impl Connector for Web {
         }
     }
 
+    async fn disconnecting(&self) {}
+
     async fn disconnected(&self) {}
 }
 

@@ -33,6 +33,8 @@ impl Connector for View {
         self.ui_ready(ui).await;
     }
 
+    async fn disconnecting(&self) {}
+
     async fn disconnected(&self) {}
 }
 

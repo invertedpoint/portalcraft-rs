@@ -74,6 +74,6 @@ pub(crate) fn receiver_of(
     injector: &crate::stand_in::Injector,
 ) -> tokio::sync::mpsc::UnboundedReceiver<Signal> {
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-    injector.connect(sender);
+    injector.connect(sender, &objectspell::Topology::new());
     receiver
 }

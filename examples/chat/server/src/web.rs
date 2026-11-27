@@ -32,6 +32,8 @@ impl Connector for Web {
         self.configured(PORTAL_ADDR.to_string()).await;
     }
 
+    async fn disconnecting(&self) {}
+
     async fn disconnected(&self) {}
 }
 

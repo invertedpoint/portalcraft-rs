@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use objectspell::{AnyState, EmitterCore, ListenerHandle, Signal};
+use objectspell::{AnyState, EmitterCore, ListenerHandle, Signal, Topology};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::registry::ContractRegistration;
@@ -37,8 +37,8 @@ impl Injector {
         self.lock().broadcast(signal);
     }
 
-    pub(crate) fn connect(&self, receiver: UnboundedSender<Signal>) {
-        self.lock().connect(receiver);
+    pub(crate) fn connect(&self, receiver: UnboundedSender<Signal>, topology: &Topology) {
+        self.lock().connect(receiver, topology);
     }
 
     fn lock(&self) -> MutexGuard<'_, EmitterCore> {
@@ -61,7 +61,7 @@ impl StandIn {
 
 #[objectspell::async_trait]
 impl AnyState for StandIn {
-    async fn start_listener(&self) -> Option<ListenerHandle> {
+    async fn start_listener(&self, _topology: &Topology) -> Option<ListenerHandle> {
         None
     }
 
@@ -89,8 +89,8 @@ impl AnyState for StandIn {
         self.injector.emit(signal);
     }
 
-    async fn connect_receiver(&self, sender: UnboundedSender<Signal>) {
-        self.injector.connect(sender);
+    async fn connect_receiver(&self, sender: UnboundedSender<Signal>, topology: &Topology) {
+        self.injector.connect(sender, topology);
     }
 }
 
@@ -107,7 +107,7 @@ mod tests {
         assert_eq!(stand_in.emitter_routes().await, ["pinged", "armed"]);
         assert!(stand_in.sender().await.is_none());
         assert!(stand_in.declared_routes().await.is_empty());
-        assert!(stand_in.start_listener().await.is_none());
+        assert!(stand_in.start_listener(&Topology::new()).await.is_none());
     }
 
     #[tokio::test]
@@ -115,7 +115,7 @@ mod tests {
         let injector = Injector::new("Pinger");
         let stand_in = StandIn::new(&PINGER, injector.clone());
         let (sender, mut wired) = tokio::sync::mpsc::unbounded_channel();
-        stand_in.connect_receiver(sender).await;
+        stand_in.connect_receiver(sender, &Topology::new()).await;
         let mut also = receiver_of(&injector);
 
         injector.emit(Signal::new("Pinger", "armed"));

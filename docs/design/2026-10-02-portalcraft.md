@@ -45,8 +45,8 @@ The goal of this version is to prove the idea end to end, then decide about publ
    - Browser: it calls `self.dial(url, digest)`.
    - Contracts are never listed; the Portal brings them.
 6. **Browser ↔ server links only.** A server Portal listens and a browser Portal dials; there are
-   no server-to-server links and no relaying. Lifecycle signals (`connected`/`disconnected`)
-   never cross. Peers exchange imports and exports when a session opens and refuse a signature
+   no server-to-server links and no relaying. Lifecycle signals (`connected`, `disconnecting` and
+   `disconnected`) never cross. Peers exchange imports and exports when a session opens and refuse a signature
    mismatch.
 7. **Demos**, each a server crate and a browser crate under `examples/<demo>/`:
    - Max's server/browser sketch first, as `examples/simple`: `App` and `Monitor` on the
@@ -100,6 +100,8 @@ impl Connector for Web {
     async fn connected(&self) {
         self.configured("127.0.0.1:4433".to_string()).await;
     }
+
+    async fn disconnecting(&self) {}
 
     async fn disconnected(&self) {}
 }
@@ -207,6 +209,8 @@ impl Connector for Web {
         self.configured(server_url(), cert_digest).await;
     }
 
+    async fn disconnecting(&self) {}
+
     async fn disconnected(&self) {}
 }
 ```
@@ -242,6 +246,8 @@ impl Connector for View {
         page::render(ui_events);
         self.ui_ready(ui).await;
     }
+
+    async fn disconnecting(&self) {}
 
     async fn disconnected(&self) {}
 }
@@ -381,8 +387,9 @@ For `#[portalcraft::emitter] pub trait View { async fn updated(); }` it emits on
   - **Configuration:** `listen(addr)` on the server or `dial(url, digest)` in the browser,
     called from an application receiver, starts the network. A second call is ignored and
     logged. Signals before that are dropped, as with no peer.
-  - **Lifecycle:** `connected` starts nothing. On `disconnected` it shuts the sessions down
-    gracefully (below), before the built-in receiver stops its listener.
+  - **Lifecycle:** `connected` starts nothing. On `disconnecting` it stops importing: the hub
+    drops what peers send and the Portal's own emits (below). On `disconnected` it shuts the
+    sessions down gracefully (below), before the built-in receiver stops its listener.
   - **Export:** every signal on a route that crosses is encoded once, and only if some session
     imports its channel, then queued to each such session.
   - **Emits** its own channel, per session: `opened()` and `closed(reason: String)`. On the
@@ -397,8 +404,12 @@ For `#[portalcraft::emitter] pub trait View { async fn updated(); }` it emits on
 - **Graceful shutdown.** `Hub::shutdown` raises a flag that every session watches, including one
   that opens later. Each session then ends, which drops its senders, so its writer drains its queue,
   finishes its stream and closes the connection. A signal emitted just before `disconnect()`
-  (`App.completed` in the sketch) is in the Portal's queue ahead of `disconnected`, so it still
-  reaches the browsers.
+  (`App.completed` in the sketch) is exported before `disconnected`, which comes only once the
+  topology is silent, so it still reaches the browsers. The Portal stops importing on
+  `disconnecting`: the hub keeps a `closing` flag in its sessions lock, and under that lock
+  `deliver` and the `Portal.*` emits drop their signal once it is set, so each is entirely before
+  the flag or not at all. A peer that kept sending would otherwise keep the topology from falling
+  silent. The lock is taken before the injector's, never after.
 
 ### Wire protocol
 
@@ -580,3 +591,8 @@ Dependencies:
   for merging objectspell's `portalcraft` branch. And before any decision to publish: depth-limited
   decoding, a hello timeout and a cap on sessions, an Origin check, and one export per channel name
   when two compiled-in emitters share one.
+- **2026-11-17:** the Portal stops importing on `Connector.disconnecting`, because objectspell now
+  emits `disconnected` only once the topology is silent, and a peer that keeps sending would keep
+  it from ever falling silent. `Shutdown` stays on `disconnected`, which now runs after everything
+  was exported. Emitters are wired with the topology, so the Portal and the stand-ins pass it on
+  in `connect_receiver`. Every Connector receiver gains `disconnecting`.

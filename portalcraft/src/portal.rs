@@ -7,7 +7,7 @@ use std::sync::Arc;
 use objectspell::connector::Connectable;
 use objectspell::tokio::sync::Mutex;
 use objectspell::{
-    AnyState, DispatcherRegistration, ListenerHandle, Signal, SignalDispatcher, StateCore,
+    AnyState, DispatcherRegistration, ListenerHandle, Signal, SignalDispatcher, StateCore, Topology,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -106,6 +106,7 @@ impl Connectable for Portal {
             }
         }
         // Ahead of the built-in receiver, which stops the listener.
+        core.register(Box::new(StopImporting { hub: hub.clone() }));
         core.register(Box::new(Shutdown { portal }));
         core.install_connector_receiver();
 
@@ -136,6 +137,27 @@ impl SignalDispatcher for Export {
 
     async fn dispatch(&self, signal: &Signal) {
         self.hub.export(signal);
+    }
+}
+
+/// On `Connector.disconnecting`, stops importing what peers send, which would keep the topology
+/// from falling silent.
+struct StopImporting {
+    hub: Hub,
+}
+
+#[objectspell::async_trait]
+impl SignalDispatcher for StopImporting {
+    fn channel(&self) -> &'static str {
+        "Connector"
+    }
+
+    fn route(&self) -> &'static str {
+        "disconnecting"
+    }
+
+    async fn dispatch(&self, _signal: &Signal) {
+        self.hub.stop_importing();
     }
 }
 
@@ -171,8 +193,8 @@ struct PortalState {
 
 #[objectspell::async_trait]
 impl AnyState for PortalState {
-    async fn start_listener(&self) -> Option<ListenerHandle> {
-        self.core.lock().await.spawn_listener()
+    async fn start_listener(&self, topology: &Topology) -> Option<ListenerHandle> {
+        self.core.lock().await.spawn_listener(topology)
     }
 
     async fn sender(&self) -> Option<mpsc::UnboundedSender<Signal>> {
@@ -199,7 +221,7 @@ impl AnyState for PortalState {
         self.injector.emit(signal);
     }
 
-    async fn connect_receiver(&self, sender: mpsc::UnboundedSender<Signal>) {
-        self.injector.connect(sender);
+    async fn connect_receiver(&self, sender: mpsc::UnboundedSender<Signal>, topology: &Topology) {
+        self.injector.connect(sender, topology);
     }
 }

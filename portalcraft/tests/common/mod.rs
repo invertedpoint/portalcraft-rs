@@ -37,6 +37,8 @@ pub mod setup {
             self.configured("127.0.0.1:0".to_string()).await;
         }
 
+        async fn disconnecting(&self) {}
+
         async fn disconnected(&self) {}
     }
 

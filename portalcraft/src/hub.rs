@@ -1,5 +1,5 @@
 //! What every session of one Portal shares: who is connected, what each one imports, where
-//! arriving signals go, and whether the Portal is shutting down.
+//! arriving signals go, whether the Portal still imports, and whether it is shutting down.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,6 +38,11 @@ struct Shared {
 
 #[derive(Default)]
 struct Sessions {
+    /// Set on `Connector.disconnecting`. From then on what peers send and the `Portal.*` emits
+    /// are dropped. It sits under the lock that each delivery and emit holds, so a delivery is
+    /// entirely before the flag or not at all. The lock is taken before the injector's, never
+    /// after.
+    closing: bool,
     next: u64,
     open: HashMap<u64, Session>,
 }
@@ -85,38 +90,49 @@ impl Hub {
 
     /// Register an agreed session and emit `Portal.opened`.
     pub(crate) fn open(&self, sends: BTreeSet<String>, outbound: UnboundedSender<Vec<u8>>) -> u64 {
-        let id = {
-            let mut sessions = self.lock();
-            let id = sessions.next;
-            sessions.next += 1;
-            sessions.open.insert(id, Session { sends, outbound });
-            id
-        };
-        self.shared.portal.emit(Signal::new(PORTAL, "opened"));
+        let mut sessions = self.lock();
+        let id = sessions.next;
+        sessions.next += 1;
+        sessions.open.insert(id, Session { sends, outbound });
+        self.emit_portal(&sessions, Signal::new(PORTAL, "opened"));
         id
     }
 
     /// Forget a session and emit `Portal.closed(reason)`. Closing twice reports once. This drops
     /// the hub's sender for the session; its writer ends once the session drops its own.
     pub(crate) fn close(&self, id: u64, reason: &str) {
-        let removed = self.lock().open.remove(&id);
-        if removed.is_some() {
-            self.fail(reason);
+        let mut sessions = self.lock();
+        if sessions.open.remove(&id).is_some() {
+            self.emit_closed(&sessions, reason);
         }
     }
 
     /// Emit `Portal.closed(reason)` for a session that never opened, or a Portal that could not
     /// listen or dial.
     pub(crate) fn fail(&self, reason: &str) {
-        self.shared
-            .portal
-            .emit(Signal::new(PORTAL, "closed").with_param("reason", reason.to_string()));
+        self.emit_closed(&self.lock(), reason);
+    }
+
+    fn emit_closed(&self, sessions: &Sessions, reason: &str) {
+        self.emit_portal(
+            sessions,
+            Signal::new(PORTAL, "closed").with_param("reason", reason.to_string()),
+        );
+    }
+
+    /// Emit on the Portal's channel unless importing has stopped. The caller holds the sessions
+    /// lock, which is what makes the check and the emit one step.
+    fn emit_portal(&self, sessions: &Sessions, signal: Signal) {
+        if !sessions.closing {
+            self.shared.portal.emit(signal);
+        }
     }
 
     /// Emit `Portal.listening(addr, cert_digest)`: the server is bound.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn listening(&self, addr: String, cert_digest: Vec<u8>) {
-        self.shared.portal.emit(
+        self.emit_portal(
+            &self.lock(),
             Signal::new(PORTAL, "listening")
                 .with_param("addr", addr)
                 .with_param("cert_digest", cert_digest),
@@ -175,7 +191,8 @@ impl Hub {
         }
     }
 
-    /// Decode a signal from a peer and emit it from its stand-in.
+    /// Decode a signal from a peer and emit it from its stand-in. Once importing has stopped, the
+    /// signal is checked and dropped.
     pub(crate) fn deliver(
         &self,
         envelope: Envelope,
@@ -196,8 +213,17 @@ impl Hub {
 
         let signal = (contract.decode)(&envelope.route, &envelope.payload)
             .map_err(|error| error.to_string())?;
-        injector.emit(signal);
+        let sessions = self.lock();
+        if !sessions.closing {
+            injector.emit(signal);
+        }
         Ok(())
+    }
+
+    /// Stop importing: drop what peers send and the `Portal.*` emits from now on. Sessions stay
+    /// open, and `export` goes on, so what the topology still emits reaches the peers.
+    pub(crate) fn stop_importing(&self) {
+        self.lock().closing = true;
     }
 
     /// Ask every session to end once what is already queued for it has been sent.
@@ -398,6 +424,35 @@ mod tests {
         .unwrap();
 
         assert_eq!(wired.try_recv().unwrap().param::<u32>("n"), Some(9));
+    }
+
+    #[test]
+    fn a_signal_from_a_peer_after_disconnecting_is_dropped() {
+        let Fixture {
+            hub,
+            pinger,
+            portal,
+            ..
+        } = fixture();
+        let mut wired = receiver_of(&pinger);
+        let mut lifecycle = receiver_of(&portal);
+        let armed = || Envelope {
+            channel: "Pinger".into(),
+            route: "armed".into(),
+            payload: vec![],
+        };
+
+        hub.stop_importing();
+
+        hub.deliver(armed(), &channels(&["Pinger"])).unwrap();
+        let (id, _frames) = open(&hub, &[]);
+        hub.close(id, "gone");
+        hub.fail("unreachable");
+        hub.listening("127.0.0.1:4433".to_string(), vec![7; 32]);
+
+        assert!(wired.try_recv().is_err(), "a peer's signal is dropped");
+        assert!(lifecycle.try_recv().is_err(), "so are the Portal's own");
+        assert_eq!(hub.sessions(), 0, "the session still closed");
     }
 
     #[test]

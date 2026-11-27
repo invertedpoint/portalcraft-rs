@@ -53,6 +53,8 @@ impl Connector for Web {
         self.configured("127.0.0.1:4433".to_string()).await;
     }
 
+    async fn disconnecting(&self) {}
+
     async fn disconnected(&self) {}
 }
 
@@ -159,6 +161,8 @@ impl Connector for Web {
         self.configured(server_url(), cert_digest).await;
     }
 
+    async fn disconnecting(&self) {}
+
     async fn disconnected(&self) {}
 }
 ```
@@ -194,6 +198,8 @@ impl Connector for View {
         page::render(ui_events);
         self.ui_ready(ui).await;
     }
+
+    async fn disconnecting(&self) {}
 
     async fn disconnected(&self) {}
 }
@@ -275,7 +281,8 @@ big-endian length followed by a postcard-encoded message of at most 64 KiB. Each
 - **No peer, no signal.** A signal emitted while no peer imports its channel is dropped, as with a
   local emitter that has no receivers. That is why `App` speaks on `Portal.opened`, not on
   `Connector.connected`: the server connects before any browser exists.
-- **Lifecycle stays local.** `Connector.connected` and `Connector.disconnected` never cross.
+- **Lifecycle stays local.** `Connector.connected`, `Connector.disconnecting` and
+  `Connector.disconnected` never cross.
 - **Every session opens with a signature check.** Each side says what it imports (its contracts) and
   what it exports (its local components whose signals can cross). A channel that one side imports
   and the other exports must be declared the same way: the same signals, with the same parameter
@@ -288,9 +295,12 @@ big-endian length followed by a postcard-encoded message of at most 64 KiB. Each
 - **A refusal carries its reason.** A side that refuses a session sends its reason as its last
   frame (`Message::Refused`), because a page never sees a QUIC close reason. Both sides then report
   it in `Portal.closed(reason)`.
-- **Shutdown is graceful.** On `Connector.disconnected`, each session sends what is queued,
-  finishes its stream and closes, so a signal emitted just before `disconnect()` (`App.completed`
-  in the sketch) still reaches the peers.
+- **Shutdown is graceful.** On `Connector.disconnecting`, the Portal stops importing: what peers
+  send, and its own `Portal.*` signals, are dropped from then on, so a talkative peer cannot keep
+  the topology from falling silent. Everything the topology still emits goes out. On
+  `Connector.disconnected`, which comes once the topology is silent, each session sends what is
+  queued, finishes its stream and closes, so a signal emitted just before `disconnect()`
+  (`App.completed` in the sketch) still reaches the peers.
 - **Only serialisable signals cross.** portalcraft turns on ObjectSpell's `serde` feature, with
   which every emitter registers an encoder for its signals. A signal crosses only if all its
   parameters are `Serialize`, and a contract's parameters must be `Deserialize`. The others stay

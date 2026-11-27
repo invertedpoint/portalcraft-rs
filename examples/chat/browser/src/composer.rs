@@ -38,5 +38,7 @@ impl Connector for Composer {
         }
     }
 
+    async fn disconnecting(&self) {}
+
     async fn disconnected(&self) {}
 }
