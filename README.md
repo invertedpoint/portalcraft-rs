@@ -227,7 +227,9 @@ have that receiver call `listen(addr)` on the server or `dial(url, cert_digest)`
 
 ## Run the examples
 
-Both need `~/lab/objectspell-rs` on branch `portalcraft`. That branch adds what portalcraft relies
+Both need [objectspell-rs](https://github.com/invertedpoint/objectspell-rs) on branch
+[`portalcraft`](https://github.com/invertedpoint/objectspell-rs/tree/portalcraft), cloned next to
+this repository, because portalcraft depends on it by path. That branch adds what portalcraft relies
 on: listeners that run on a browser's event loop, and the optional `serde` feature. You also need
 `trunk`, the `wasm32-unknown-unknown` target, and Chrome, where both examples were checked. Run each
 example from the repository root.

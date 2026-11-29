@@ -7,11 +7,12 @@ notes: `main` only constructs and connects, and the Portal is configured by a si
 
 ## Context
 
-ObjectSpell (`~/lab/objectspell-rs`, crates.io 0.1.0) wires async components inside one process:
-the channel is the emitting struct's type name, the route is the method name, payloads are
-`Arc<dyn Any + Send + Sync>`, listeners run on `tokio::spawn`, and receivers self-register via
-`inventory`. Two lab crates (`~/lab/webtransport_server`, `~/lab/webtransport_ui`) show
-WebTransport working between a `wtransport` server and a Yew/wasm client.
+ObjectSpell ([objectspell-rs](https://github.com/invertedpoint/objectspell-rs), crates.io 0.1.0)
+wires async components inside one process: the channel is the emitting struct's type name, the
+route is the method name, payloads are `Arc<dyn Any + Send + Sync>`, listeners run on
+`tokio::spawn`, and receivers self-register via `inventory`. Two unpublished lab crates,
+`webtransport_server` and `webtransport_ui`, show WebTransport working between a `wtransport`
+server and a Yew/wasm client.
 
 portalcraft lets an application be split into **subsystems**. Each subsystem is an ordinary
 ObjectSpell topology with its own `Connector`, running on a server or in a browser, and signals
@@ -24,8 +25,9 @@ The goal of this version is to prove the idea end to end, then decide about publ
 ## Decisions
 
 1. **Lab proof of concept.** YAGNI on API polish; nothing is published.
-2. **Two objectspell changes**, on branch `portalcraft` in `~/lab/objectspell-rs`, used as a
-   path dependency:
+2. **Two objectspell changes**, on branch
+   [`portalcraft`](https://github.com/invertedpoint/objectspell-rs/tree/portalcraft) in
+   objectspell-rs, used as a path dependency:
    - (a) listeners that run on the browser's event loop (`ListenerHandle`);
    - (b) an optional `serde` feature, with which every emitter registers an encoder for its
      signals. Only routes whose parameters are all `Serialize` can cross; the others stay local.
@@ -52,8 +54,8 @@ The goal of this version is to prove the idea end to end, then decide about publ
    - Max's server/browser sketch first, as `examples/simple`: `App` and `Monitor` on the
      server, `View` and `Dashboard` in the browser, with Yew;
    - then a chat room, as `examples/chat`.
-8. **Name: portalcraft**, in `~/lab/portalcraft-rs`, with crates `portalcraft` and
-   `portalcraft-macros`.
+8. **Name: portalcraft**, in [portalcraft-rs](https://github.com/invertedpoint/portalcraft-rs),
+   with crates `portalcraft` and `portalcraft-macros`.
 
 ## How it reads (Max's sketch)
 
@@ -493,7 +495,7 @@ For `#[portalcraft::emitter] pub trait View { async fn updated(); }` it emits on
 - Custom certificates and authentication beyond certificate-hash pinning.
 - Publishing.
 
-## Repository layout (`~/lab/portalcraft-rs`)
+## Repository layout
 
 ```
 Cargo.toml                workspace; default-members exclude the wasm-only examples
